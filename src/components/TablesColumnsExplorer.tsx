@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import type { ConsolidatedEntity, ConsolidatedColumn } from '../types/schema';
 import {
   IconDatabase,
@@ -10,6 +10,7 @@ import {
   IconLayers,
   IconChevronRight,
   IconInfo,
+  IconX,
 } from './Icons';
 
 interface TablesColumnsExplorerProps {
@@ -19,6 +20,11 @@ interface TablesColumnsExplorerProps {
   selectedColumnName: string | null;
   onSelectEntity: (entityName: string) => void;
   onSelectColumn: (entityName: string, columnName: string) => void;
+  onClearColumnSelection?: () => void;
+}
+
+function formatSimpleSourceLine(s: { dataset: string; table: string; column: string }): string {
+  return [s.dataset, s.table, s.column].filter(Boolean).join(' > ');
 }
 
 export function TablesColumnsExplorer({
@@ -28,6 +34,7 @@ export function TablesColumnsExplorer({
   selectedColumnName,
   onSelectEntity,
   onSelectColumn,
+  onClearColumnSelection,
 }: TablesColumnsExplorerProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [datasetFilter, setDatasetFilter] = useState<string>('all');
@@ -40,11 +47,19 @@ export function TablesColumnsExplorer({
     return initial;
   });
 
+  const inlinePanelRef = useRef<HTMLTableRowElement | null>(null);
+
+  useEffect(() => {
+    if (selectedEntityName && selectedColumnName && inlinePanelRef.current) {
+      inlinePanelRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [selectedEntityName, selectedColumnName]);
+
   // Toggle single entity
   const toggleEntity = (entityName: string) => {
     setExpandedEntities((prev) => ({
       ...prev,
-      [entityName]: !prev[entityName],
+      [entityName]: !(prev[entityName] ?? true),
     }));
   };
 
@@ -114,6 +129,15 @@ export function TablesColumnsExplorer({
 
   const totalFilteredColumns = filteredEntities.reduce((sum, e) => sum + e.columns.length, 0);
 
+  const handleColumnClick = (entityName: string, columnName: string) => {
+    if (selectedEntityName === entityName && selectedColumnName === columnName) {
+      onClearColumnSelection?.();
+      return;
+    }
+    onSelectEntity(entityName);
+    onSelectColumn(entityName, columnName);
+  };
+
   return (
     <div className="explorer-card">
       {/* Explorer Header */}
@@ -121,20 +145,20 @@ export function TablesColumnsExplorer({
         <div>
           <h3 className="explorer-title">
             <IconLayers size={18} className="explorer-title-icon" />
-            Tables &amp; Columns Explorer
+            Columns, simplified
           </h3>
           <p className="explorer-subtitle">
-            Structured view of consolidated schema entities, columns, data types, and original source lineages.
+            Browse every table column, its type, and where it came from. Click any row to see its full origin.
           </p>
         </div>
 
         {/* Expand / Collapse Controls */}
         <div className="explorer-actions">
-          <button className="btn btn--secondary btn--sm" onClick={handleExpandAll}>
+          <button type="button" className="btn btn--secondary btn--sm" onClick={handleExpandAll}>
             <IconChevronDown size={13} />
             Expand All
           </button>
-          <button className="btn btn--secondary btn--sm" onClick={handleCollapseAll}>
+          <button type="button" className="btn btn--secondary btn--sm" onClick={handleCollapseAll}>
             <IconChevronUp size={13} />
             Collapse All
           </button>
@@ -149,12 +173,13 @@ export function TablesColumnsExplorer({
           <input
             type="text"
             className="explorer-search__input"
-            placeholder="Search entities, columns, source tables…"
+            placeholder="Search tables, columns, or original files…"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
           />
           {searchQuery && (
             <button
+              type="button"
               className="explorer-search__clear"
               onClick={() => setSearchQuery('')}
               aria-label="Clear search"
@@ -174,7 +199,7 @@ export function TablesColumnsExplorer({
               value={datasetFilter}
               onChange={(e) => setDatasetFilter(e.target.value)}
             >
-              <option value="all">All Source Datasets ({sourceDatasets.length})</option>
+              <option value="all">All Datasets ({sourceDatasets.length})</option>
               {sourceDatasets.map((ds) => (
                 <option key={ds} value={ds}>
                   {ds}
@@ -228,6 +253,7 @@ export function TablesColumnsExplorer({
                 >
                   <div className="explorer-entity-header__left">
                     <button
+                      type="button"
                       className="explorer-entity-toggle"
                       aria-label={isExpanded ? 'Collapse table' : 'Expand table'}
                       onClick={(e) => {
@@ -251,25 +277,12 @@ export function TablesColumnsExplorer({
                     {entity.source_tables && entity.source_tables.length > 0 && (
                       <div className="explorer-entity-source-tags">
                         {entity.source_tables.map((st, i) => (
-                          <span key={i} className="source-table-tag" title={`Source: ${st.dataset || 'N/A'} - ${st.table}`}>
-                            {st.dataset ? `${st.dataset} · ` : ''}{st.table}
+                          <span key={i} className="source-table-tag" title={`Original file: ${st.dataset || 'Dataset'} > ${st.table}`}>
+                            {st.dataset ? `${st.dataset} > ` : ''}{st.table}
                           </span>
                         ))}
                       </div>
                     )}
-                  </div>
-
-                  <div className="explorer-entity-header__right">
-                    <button
-                      className="btn btn--secondary btn--sm"
-                      style={{ padding: '3px 8px', fontSize: 11 }}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onSelectEntity(entity.name);
-                      }}
-                    >
-                      Inspect Lineage
-                    </button>
                   </div>
                 </div>
 
@@ -284,107 +297,140 @@ export function TablesColumnsExplorer({
                     <table className="explorer-columns-table">
                       <thead>
                         <tr>
-                          <th style={{ width: '28%' }}>Consolidated Column</th>
+                          <th style={{ width: '30%' }}>Column</th>
                           <th style={{ width: '14%' }}>Data Type</th>
-                          <th style={{ width: '44%' }}>Original Source Reference (Lineage)</th>
-                          <th style={{ width: '14%', textAlign: 'right' }}>Actions</th>
+                          <th style={{ width: '42%' }}>Where it came from</th>
+                          <th style={{ width: '14%', textAlign: 'right' }}>Details</th>
                         </tr>
                       </thead>
                       <tbody>
                         {entity.columns.map((col: ConsolidatedColumn) => {
                           const isColSelected = isSelected && selectedColumnName === col.name;
-                          const hasMultiSources = col.sources.length > 1;
+                          const tooltipText = col.sources.map(formatSimpleSourceLine).join('\n');
 
                           return (
-                            <tr
-                              key={col.id}
-                              className={`explorer-col-row ${isColSelected ? 'explorer-col-row--selected' : ''}`}
-                              onClick={() => {
-                                onSelectEntity(entity.name);
-                                onSelectColumn(entity.name, col.name);
-                              }}
-                            >
-                              {/* Column Name */}
-                              <td>
-                                <div className="explorer-col-name-cell">
-                                  {col.is_primary_key && (
-                                    <span className="schema-col-key schema-col-key--pk" title="Primary Key">
-                                      <IconKey size={11} /> PK
-                                    </span>
-                                  )}
-                                  {!col.is_primary_key && col.is_foreign_key && (
-                                    <span className="schema-col-key schema-col-key--fk" title="Foreign Key">
-                                      FK
-                                    </span>
-                                  )}
-                                  <span className="explorer-col-name-text">{col.name}</span>
-                                </div>
-                                {col.description && (
-                                  <div className="explorer-col-desc">{col.description}</div>
-                                )}
-                              </td>
-
-                              {/* Data Type */}
-                              <td>
-                                <span className="schema-col-type schema-col-type--pill">
-                                  {col.data_type}
-                                </span>
-                              </td>
-
-                              {/* Original Source Reference */}
-                              <td>
-                                {col.sources.length === 0 ? (
-                                  <span className="source-ref-none">Direct / Generated</span>
-                                ) : (
-                                  <div className="source-refs-list">
-                                    {col.sources.map((s, idx) => (
-                                      <div key={idx} className="source-ref-item">
-                                        <div className="source-ref-pill">
-                                          {s.dataset && (
-                                            <span className="source-ref-pill__dataset">
-                                              {s.dataset}
-                                            </span>
-                                          )}
-                                          <span className="source-ref-pill__table">
-                                            {s.table || 'Table'}
-                                          </span>
-                                          <span className="source-ref-pill__arrow">➔</span>
-                                          <span className="source-ref-pill__column">
-                                            {s.column || 'column'}
-                                          </span>
-                                        </div>
-                                        {s.notes && (
-                                          <span className="source-ref-notes" title={s.notes}>
-                                            ({s.notes})
-                                          </span>
-                                        )}
-                                      </div>
-                                    ))}
-
-                                    {hasMultiSources && (
-                                      <span className="multi-source-indicator">
-                                        Merged from {col.sources.length} sources
+                            <Fragment key={col.id}>
+                              <tr
+                                className={`explorer-col-row ${isColSelected ? 'explorer-col-row--selected' : ''}`}
+                                onClick={() => handleColumnClick(entity.name, col.name)}
+                              >
+                                {/* Column Name */}
+                                <td>
+                                  <div className="explorer-col-name-cell">
+                                    {col.is_primary_key && (
+                                      <span className="schema-col-key schema-col-key--pk" title="Primary Key">
+                                        <IconKey size={11} /> PK
                                       </span>
                                     )}
+                                    {!col.is_primary_key && col.is_foreign_key && (
+                                      <span className="schema-col-key schema-col-key--fk" title="Foreign Key">
+                                        FK
+                                      </span>
+                                    )}
+                                    <span className="explorer-col-name-text">{col.name}</span>
                                   </div>
-                                )}
-                              </td>
+                                  {col.description && (
+                                    <div className="explorer-col-desc">{col.description}</div>
+                                  )}
+                                </td>
 
-                              {/* Actions */}
-                              <td style={{ textAlign: 'right' }}>
-                                <button
-                                  className="btn btn--secondary btn--sm"
-                                  style={{ padding: '2px 8px', fontSize: 11 }}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onSelectEntity(entity.name);
-                                    onSelectColumn(entity.name, col.name);
-                                  }}
-                                >
-                                  Lineage
-                                </button>
-                              </td>
-                            </tr>
+                                {/* Data Type */}
+                                <td>
+                                  <span className="schema-col-type schema-col-type--pill">
+                                    {col.data_type}
+                                  </span>
+                                </td>
+
+                                {/* Simplified Origin Line */}
+                                <td>
+                                  {col.sources.length === 0 ? (
+                                    <span className="source-ref-none">Direct / workflow value</span>
+                                  ) : col.sources.length === 1 ? (
+                                    <span className="explorer-origin-line">
+                                      {formatSimpleSourceLine(col.sources[0])}
+                                    </span>
+                                  ) : (
+                                    <span
+                                      className="multi-source-indicator"
+                                      title={tooltipText}
+                                      style={{ marginTop: 0 }}
+                                    >
+                                      Combined from {col.sources.length} places
+                                    </span>
+                                  )}
+                                </td>
+
+                                {/* Details Toggle */}
+                                <td style={{ textAlign: 'right' }}>
+                                  <button
+                                    type="button"
+                                    className="btn btn--secondary btn--sm"
+                                    style={{ padding: '2px 8px', fontSize: 11 }}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleColumnClick(entity.name, col.name);
+                                    }}
+                                  >
+                                    {isColSelected ? 'Hide' : 'Where it came from'}
+                                  </button>
+                                </td>
+                              </tr>
+
+                              {isColSelected && (
+                                <tr ref={inlinePanelRef} className="explorer-origin-detail-row">
+                                  <td colSpan={4}>
+                                    <div className="explorer-origin-panel">
+                                      <div className="explorer-origin-panel__header">
+                                        <div>
+                                          <strong>Where it came from:</strong>{' '}
+                                          <span>
+                                            {entity.name}.{col.name}
+                                          </span>{' '}
+                                          <span className="schema-col-type schema-col-type--pill">
+                                            {col.data_type}
+                                          </span>
+                                        </div>
+                                        <button
+                                          type="button"
+                                          className="modal__close"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            onClearColumnSelection?.();
+                                          }}
+                                          aria-label="Close origin details"
+                                        >
+                                          <IconX size={15} />
+                                        </button>
+                                      </div>
+
+                                      {col.sources.length === 0 ? (
+                                        <p className="explorer-origin-panel__empty">
+                                          Created directly in the consolidated schema (no original file column listed).
+                                        </p>
+                                      ) : (
+                                        <ul className="explorer-origin-panel__list">
+                                          {col.sources.map((src, sIdx) => (
+                                            <li key={sIdx} className="explorer-origin-panel__item">
+                                              <span>{formatSimpleSourceLine(src)}</span>
+                                              {typeof src.confidence === 'number' && (
+                                                <span className="dataset-card__badge badge--info" style={{ fontSize: 10 }}>
+                                                  {Math.round(src.confidence * 100)}% match
+                                                </span>
+                                              )}
+                                              {src.notes && (
+                                                <span style={{ color: 'var(--color-text-tertiary)', fontSize: 12 }}>
+                                                  — {src.notes}
+                                                </span>
+                                              )}
+                                            </li>
+                                          ))}
+                                        </ul>
+                                      )}
+                                    </div>
+                                  </td>
+                                </tr>
+                              )}
+                            </Fragment>
                           );
                         })}
                       </tbody>

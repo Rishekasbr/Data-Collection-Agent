@@ -3,7 +3,6 @@ import {
   fetchAllDatasetSources,
   isSupabaseConfigured,
   setSupabaseAnonKey,
-  deduplicateDatasetRows,
   type DatasetSourceRow,
 } from '../utils/supabaseClient';
 import type { CollectionRunContext } from '../types';
@@ -15,8 +14,9 @@ import {
   IconExternalLink,
   IconFilter,
   IconWarning,
-  IconCheck,
 } from './Icons';
+import { PageContainer } from './PageContainer';
+import { PageHeader } from './PageHeader';
 
 interface CollectedDatasetsPageProps {
   initialTopicFilter?: string;
@@ -334,12 +334,15 @@ export function CollectedDatasetsPage({
   const [isLoading, setIsLoading] = useState(false);
   const [isLivePolling, setIsLivePolling] = useState(true);
   const [isSyncing, setIsSyncing] = useState(false);
-  const [lastSyncedTime, setLastSyncedTime] = useState<Date | null>(null);
+  const [, setLastSyncedTime] = useState<Date | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [matchedByTopic, setMatchedByTopic] = useState(false);
+  const [, setMatchedByTopic] = useState(false);
   const [anonKeyInput, setAnonKeyInput] = useState('');
   const [showKeyInput, setShowKeyInput] = useState(false);
   const [downloadNotice, setDownloadNotice] = useState<DownloadNoticeState | null>(null);
+  const activeRunTopic = activeRunContext?.topic;
+  const activeRunId = activeRunContext?.runId;
+  const hasActiveRunContext = Boolean(activeRunContext);
 
   const [datasetsByPlatform, setDatasetsByPlatform] = useState<{
     kaggle: DatasetSourceRow[];
@@ -376,22 +379,13 @@ export function CollectedDatasetsPage({
       setError(null);
 
       try {
-        // Fetch all stored dataset sources across all four tables unconditionally
-        const res = await fetchAllDatasetSources();
+        const res = await fetchAllDatasetSources(activeRunTopic, activeRunId);
 
-        setDatasetsByPlatform((prev) => {
-          // Merge incoming records with existing to preserve progressive stream
-          const mergeCategory = (existing: DatasetSourceRow[], incoming: DatasetSourceRow[]) => {
-            const combined = [...incoming, ...existing];
-            return deduplicateDatasetRows(combined);
-          };
-
-          return {
-            kaggle: mergeCategory(prev.kaggle, res.kaggle),
-            huggingface: mergeCategory(prev.huggingface, res.huggingface),
-            github: mergeCategory(prev.github, res.github),
-            zenodo: mergeCategory(prev.zenodo, res.zenodo),
-          };
+        setDatasetsByPlatform({
+          kaggle: res.kaggle,
+          huggingface: res.huggingface,
+          github: res.github,
+          zenodo: res.zenodo,
         });
 
         setMatchedByTopic(res.matchedByTopic);
@@ -412,7 +406,7 @@ export function CollectedDatasetsPage({
         isInitialLoadRef.current = false;
       }
     },
-    []
+    [activeRunTopic, activeRunId]
   );
 
   // Initial fetch on mount
@@ -469,6 +463,14 @@ export function CollectedDatasetsPage({
     }
 
     // Optional topic filtering (UI filter only, does not hide records from main repository)
+    if (hasActiveRunContext) {
+      const activeTopic = activeRunTopic?.toLowerCase() || '';
+      list = list.filter((d) => {
+        if (d.collection_run_id) return d.collection_run_id === activeRunId;
+        return Boolean(activeTopic && d.request_topic?.toLowerCase().includes(activeTopic));
+      });
+    }
+
     if (topicFilter.trim()) {
       const tf = topicFilter.toLowerCase();
       list = list.filter((d) => d.request_topic?.toLowerCase().includes(tf));
@@ -499,7 +501,7 @@ export function CollectedDatasetsPage({
     });
 
     return list;
-  }, [activeTab, datasetsByPlatform, topicFilter, searchQuery]);
+  }, [activeTab, datasetsByPlatform, topicFilter, searchQuery, hasActiveRunContext, activeRunTopic, activeRunId]);
 
   // Unique request topics found across all datasets
   const allTopics = useMemo(() => {
@@ -611,140 +613,67 @@ export function CollectedDatasetsPage({
   };
 
   return (
-    <div className="section" style={{ padding: '24px' }}>
-      {/* ─── Header ─── */}
-      <div className="section__header" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
-        <div>
-          <h2 className="section__title">
-            <IconFolder className="section__title-icon" size={20} />
-            Collected Datasets Repository
-          </h2>
-          <p className="section__description" style={{ marginBottom: 0 }}>
-            Real dataset records collected by the Data Collector Agent across Kaggle, Hugging Face, GitHub, and Zenodo.
-          </p>
-        </div>
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-          {/* Live Sync Status Indicator */}
-          <div
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 6,
-              padding: '4px 10px',
-              borderRadius: '20px',
-              background: isLivePolling ? 'rgba(34, 197, 94, 0.12)' : 'rgba(156, 163, 175, 0.12)',
-              border: `1px solid ${isLivePolling ? 'rgba(34, 197, 94, 0.3)' : 'rgba(156, 163, 175, 0.3)'}`,
-              fontSize: 12,
-              fontWeight: 500,
-              color: isLivePolling ? '#15803d' : '#6b7280',
-            }}
-          >
-            <span
+    <PageContainer id="collected-datasets-page">
+      <PageHeader
+        icon={<IconFolder size={20} />}
+        title="Collected Datasets Repository"
+        subtitle="Real dataset records collected by the Data Collector Agent across Kaggle, Hugging Face, GitHub, and Zenodo."
+        actions={
+          <>
+            {/* Live Sync Status Indicator */}
+            <div
               style={{
-                width: 8,
-                height: 8,
-                borderRadius: '50%',
-                backgroundColor: isLivePolling ? '#22c55e' : '#9ca3af',
-                display: 'inline-block',
-                boxShadow: isLivePolling ? '0 0 6px #22c55e' : 'none',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                padding: '4px 10px',
+                borderRadius: '20px',
+                background: isLivePolling ? 'rgba(34, 197, 94, 0.12)' : 'rgba(156, 163, 175, 0.12)',
+                border: `1px solid ${isLivePolling ? 'rgba(34, 197, 94, 0.3)' : 'rgba(156, 163, 175, 0.3)'}`,
+                fontSize: 12,
+                fontWeight: 500,
+                color: isLivePolling ? '#15803d' : '#6b7280',
               }}
-            />
-            <span>{isLivePolling ? (isSyncing ? 'Syncing Supabase…' : 'Live Sync Active') : 'Live Sync Paused'}</span>
-          </div>
-
-          <button
-            type="button"
-            className="btn btn--secondary btn--sm"
-            onClick={() => setIsLivePolling((prev) => !prev)}
-            title={isLivePolling ? 'Pause background polling' : 'Resume live background polling'}
-          >
-            {isLivePolling ? 'Pause Sync' : 'Resume Sync'}
-          </button>
-
-          <button
-            type="button"
-            className="btn btn--secondary btn--sm"
-            onClick={() => loadData(false)}
-            disabled={isLoading}
-            title="Force immediate query of all 4 Supabase tables"
-          >
-            <IconRefresh size={14} className={isLoading || isSyncing ? 'spin' : ''} />
-            Refresh
-          </button>
-
-          <span className="dataset-card__badge badge--info" style={{ fontSize: 12, padding: '4px 12px' }}>
-            {totalCount} Total Records
-          </span>
-        </div>
-      </div>
-
-      {/* ─── Active Collection Run Banner ─── */}
-      {activeRunContext && (
-        <div
-          className="collection-run-banner"
-          style={{
-            marginTop: 16,
-            padding: '14px 18px',
-            background: matchedByTopic ? '#f0fdf4' : '#fefce8',
-            border: `1px solid ${matchedByTopic ? '#bbf7d0' : '#fde047'}`,
-            borderRadius: '8px',
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            flexWrap: 'wrap',
-            gap: 12,
-          }}
-        >
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <span className={`dataset-card__badge ${matchedByTopic ? 'badge--success' : 'badge--info'}`} style={{ fontSize: 11 }}>
-                <IconCheck size={10} style={{ display: 'inline', marginRight: 4 }} />
-                {matchedByTopic ? `Matched by Topic: "${activeRunContext.topic || topicFilter}"` : 'Active Collection Request'}
-              </span>
-              <code style={{ fontSize: 12, fontWeight: 600 }}>{activeRunContext.runId}</code>
-              <span className="dataset-card__badge badge--primary" style={{ fontSize: 11 }}>
-                {totalCount} record{totalCount !== 1 ? 's' : ''} available
-              </span>
-              {isSyncing && (
-                <span style={{ fontSize: 11, color: '#16a34a', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                  <span className="progress-message__spinner" style={{ width: 10, height: 10 }} />
-                  Checking for new inserts…
-                </span>
-              )}
+            >
+              <span
+                style={{
+                  width: 8,
+                  height: 8,
+                  borderRadius: '50%',
+                  backgroundColor: isLivePolling ? '#22c55e' : '#9ca3af',
+                  display: 'inline-block',
+                  boxShadow: isLivePolling ? '0 0 6px #22c55e' : 'none',
+                }}
+              />
+              <span>{isLivePolling ? (isSyncing ? 'Syncing Supabase…' : 'Live Sync Active') : 'Live Sync Paused'}</span>
             </div>
 
-            {activeRunContext.requestText && (
-              <div style={{ fontSize: 13, color: 'var(--color-text-primary)', marginTop: 6 }}>
-                <strong>User Request:</strong> &ldquo;{activeRunContext.requestText}&rdquo;
-              </div>
-            )}
+            <button
+              type="button"
+              className="btn btn--secondary btn--sm"
+              onClick={() => setIsLivePolling((prev) => !prev)}
+              title={isLivePolling ? 'Pause background polling' : 'Resume live background polling'}
+            >
+              {isLivePolling ? 'Pause Sync' : 'Resume Sync'}
+            </button>
 
-            {activeRunContext.topic && (
-              <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)', marginTop: 4 }}>
-                Filtered by topic: <code>{activeRunContext.topic}</code>
-              </div>
-            )}
-            {lastSyncedTime && (
-              <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)', marginTop: 2 }}>
-                Last checked: {lastSyncedTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })} · Monitoring Kaggle, Hugging Face, GitHub &amp; Zenodo
-              </div>
-            )}
-          </div>
+            <button
+              type="button"
+              className="btn btn--secondary btn--sm"
+              onClick={() => loadData(false)}
+              disabled={isLoading}
+              title="Force immediate query of all 4 Supabase tables"
+            >
+              <IconRefresh size={14} className={isLoading || isSyncing ? 'spin' : ''} />
+              Refresh
+            </button>
 
-          <button
-            type="button"
-            className="btn btn--secondary btn--xs"
-            onClick={() => {
-              onClearRunContext?.();
-              onClearTopicFilter?.();
-              setTopicFilter('');
-            }}
-          >
-            Clear Run Scope (View All Datasets)
-          </button>
-        </div>
-      )}
+            <span className="dataset-card__badge badge--info" style={{ fontSize: 12, padding: '4px 12px' }}>
+              {totalCount} Total Records
+            </span>
+          </>
+        }
+      />
 
       {/* ─── Download Notice Banner ─── */}
       {downloadNotice && (
@@ -840,7 +769,7 @@ export function CollectedDatasetsPage({
       )}
 
       {/* ─── Filters Bar ─── */}
-      <div className="datasets-filter-bar" style={{ marginTop: 20 }}>
+      <div className="datasets-filter-bar">
         {/* Search */}
         <div className="datasets-search-wrapper">
           <IconSearch size={14} className="datasets-search-icon" />
@@ -923,7 +852,7 @@ export function CollectedDatasetsPage({
       </div>
 
       {/* ─── Datasets Table / Progressive Stream ─── */}
-      <div className="datasets-table-container" style={{ marginTop: 16 }}>
+      <div className="datasets-table-container">
         {isLoading && totalCount === 0 ? (
           <div className="datasets-loading-state">
             <span className="progress-message__spinner" />
@@ -1006,82 +935,98 @@ CREATE POLICY "Allow anon read" ON public.zenodo_dataset_sources FOR SELECT TO a
             )}
           </div>
         ) : (
-          <div className="table-wrapper">
-            <table className="data-table">
+          <div className="datasets-table-wrapper">
+            <table className="data-table datasets-data-table">
+              <colgroup>
+                <col style={{ width: '30%' }} />
+                <col style={{ width: '10%' }} />
+                <col style={{ width: '17%' }} />
+                <col style={{ width: '21%' }} />
+                <col style={{ width: '12%' }} />
+                <col style={{ width: '10%' }} />
+              </colgroup>
               <thead>
                 <tr>
-                  <th style={{ width: '25%' }}>Dataset &amp; Source</th>
-                  <th style={{ width: '12%' }}>Platform</th>
-                  <th style={{ width: '18%' }}>Request Topic / Run</th>
-                  <th style={{ width: '18%' }}>File Name &amp; Type</th>
-                  <th style={{ width: '11%' }}>Collected At</th>
-                  <th style={{ width: '16%', textAlign: 'right' }}>Actions</th>
+                  <th>Dataset &amp; Source</th>
+                  <th>Platform</th>
+                  <th>Request Topic / Run</th>
+                  <th>File Name &amp; Type</th>
+                  <th>Collected At</th>
+                  <th className="datasets-col-actions">Actions</th>
                 </tr>
               </thead>
               <tbody>
                 {displayedDatasets.map((item, index) => {
                   const resolved = resolveDirectDownload(item);
                   const hasSourceUrl = Boolean(resolved.sourcePageUrl);
+                  const datasetTitle = item.dataset_name || item.file_name || 'Unnamed Dataset';
 
                   return (
                     <tr key={`${item.id}-${index}`}>
                       <td>
-                        <div style={{ fontWeight: 600, color: 'var(--color-text-primary)' }}>
-                          {item.dataset_name || item.file_name || 'Unnamed Dataset'}
+                        <div className="datasets-cell-stack">
+                          <div className="datasets-cell-title" title={datasetTitle}>
+                            {datasetTitle}
+                          </div>
+                          {hasSourceUrl && (
+                            <a
+                              href={resolved.sourcePageUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="source-link"
+                              style={{ marginTop: 0 }}
+                              title="Open original repository or dataset landing page in a new tab"
+                            >
+                              <span>Source Repository</span>
+                              <IconExternalLink size={10} />
+                            </a>
+                          )}
                         </div>
-                        {hasSourceUrl && (
-                          <a
-                            href={resolved.sourcePageUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="source-link"
-                            title="Open original repository or dataset landing page in a new tab"
-                          >
-                            <span>Source Repository</span>
-                            <IconExternalLink size={10} />
-                          </a>
-                        )}
                       </td>
                       <td>
-                        <span className="platform-badge platform-badge--generic">
-                          {resolved.platform}
+                        <span className="platform-badge platform-badge--generic" title={resolved.platform}>
+                          <span className="datasets-badge-text">{resolved.platform}</span>
                         </span>
                       </td>
                       <td>
-                        {item.request_topic ? (
-                          <span className="topic-badge" title={item.request_topic}>
-                            {item.request_topic}
-                          </span>
-                        ) : (
-                          <span style={{ color: 'var(--color-text-disabled)', fontSize: 12 }}>Unassociated</span>
-                        )}
-                        {item.collection_run_id && (
-                          <div style={{ fontSize: 10, color: 'var(--color-text-tertiary)', marginTop: 2 }}>
-                            Run: <code>{item.collection_run_id}</code>
-                          </div>
-                        )}
+                        <div className="datasets-cell-stack">
+                          {item.request_topic ? (
+                            <span className="topic-badge" title={item.request_topic}>
+                              <span className="datasets-badge-text">{item.request_topic}</span>
+                            </span>
+                          ) : (
+                            <span style={{ color: 'var(--color-text-disabled)', fontSize: 12 }}>Unassociated</span>
+                          )}
+                          {item.collection_run_id && (
+                            <div className="datasets-cell-sub" title={item.collection_run_id}>
+                              Run: <code>{item.collection_run_id}</code>
+                            </div>
+                          )}
+                        </div>
                       </td>
                       <td>
-                        <div style={{ fontSize: 12, wordBreak: 'break-all' }}>
-                          <code>{resolved.fileName}</code>
+                        <div className="datasets-cell-stack">
+                          <div className="datasets-cell-filename" title={resolved.fileName}>
+                            <code>{resolved.fileName}</code>
+                          </div>
+                          {resolved.fileType && (
+                            <span className="file-type-pill" style={{ marginLeft: 0 }}>
+                              {resolved.fileType.toUpperCase()}
+                            </span>
+                          )}
                         </div>
-                        {resolved.fileType && (
-                          <span className="file-type-pill" style={{ marginTop: 2, display: 'inline-block' }}>
-                            {resolved.fileType.toUpperCase()}
-                          </span>
-                        )}
                       </td>
-                      <td style={{ fontSize: 12, color: 'var(--color-text-tertiary)', whiteSpace: 'nowrap' }}>
+                      <td>
                         {item.collected_at && !isNaN(new Date(item.collected_at).getTime()) ? (
-                          <div>
-                            <div style={{ fontWeight: 500, color: 'var(--color-text-secondary)' }}>
+                          <div className="datasets-cell-stack">
+                            <div className="datasets-cell-date">
                               {new Date(item.collected_at).toLocaleDateString([], {
                                 month: 'short',
                                 day: 'numeric',
                                 year: 'numeric',
                               })}
                             </div>
-                            <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)', opacity: 0.85, marginTop: 1 }}>
+                            <div className="datasets-cell-time">
                               {new Date(item.collected_at).toLocaleTimeString([], {
                                 hour: '2-digit',
                                 minute: '2-digit',
@@ -1093,13 +1038,13 @@ CREATE POLICY "Allow anon read" ON public.zenodo_dataset_sources FOR SELECT TO a
                           '—'
                         )}
                       </td>
-                      <td style={{ textAlign: 'right' }}>
-                        <div style={{ display: 'inline-flex', gap: 6, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+                      <td className="datasets-col-actions">
+                        <div className="datasets-actions-stack">
                           {/* Real Download Button when direct downloadable file exists */}
                           {resolved.isDirectFile ? (
                             <button
                               type="button"
-                              className="btn btn--primary btn--xs"
+                              className="btn btn--primary datasets-action-btn"
                               onClick={() => handleDownload(item)}
                               title={`Download dataset file "${resolved.fileName}" directly to your device`}
                             >
@@ -1109,7 +1054,7 @@ CREATE POLICY "Allow anon read" ON public.zenodo_dataset_sources FOR SELECT TO a
                           ) : (
                             <button
                               type="button"
-                              className="btn btn--secondary btn--xs"
+                              className="btn btn--secondary datasets-action-btn"
                               onClick={() => handleOpenLandingPage(item)}
                               title="Direct file download not provided; open repository landing page"
                             >
@@ -1122,7 +1067,7 @@ CREATE POLICY "Allow anon read" ON public.zenodo_dataset_sources FOR SELECT TO a
                           {resolved.isDirectFile && hasSourceUrl && (
                             <button
                               type="button"
-                              className="btn btn--secondary btn--xs"
+                              className="btn btn--secondary datasets-action-btn"
                               onClick={() => handleOpenLandingPage(item)}
                               title="Open original repository or dataset source page"
                             >
@@ -1140,6 +1085,6 @@ CREATE POLICY "Allow anon read" ON public.zenodo_dataset_sources FOR SELECT TO a
           </div>
         )}
       </div>
-    </div>
+    </PageContainer>
   );
 }

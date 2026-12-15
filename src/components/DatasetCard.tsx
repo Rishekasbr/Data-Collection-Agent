@@ -226,8 +226,7 @@ export function DatasetCard({
               <IconInfo className="info-banner__icon" size={16} />
               <span>
                 {dataset.skipped_files.length} file
-                {dataset.skipped_files.length !== 1 ? 's' : ''} skipped (not
-                CSV):
+                {dataset.skipped_files.length !== 1 ? 's' : ''} skipped:
                 {dataset.skipped_files.length <= 5
                   ? ' ' + dataset.skipped_files.map((f) => f.path).join(', ')
                   : ` ${dataset.skipped_files
@@ -244,8 +243,7 @@ export function DatasetCard({
               <IconWarning className="info-banner__icon" size={16} />
               <span>
                 {dataset.nested_archives.length} nested ZIP archive
-                {dataset.nested_archives.length !== 1 ? 's' : ''} found but not
-                recursively inspected:{' '}
+                {dataset.nested_archives.length !== 1 ? 's' : ''} exceeded max nesting depth:{' '}
                 {dataset.nested_archives.join(', ')}
               </span>
             </div>
@@ -255,7 +253,7 @@ export function DatasetCard({
           {dataset.tables.length === 0 && !dataset.processing_error && (
             <div className="info-banner info-banner--warning">
               <IconWarning className="info-banner__icon" size={16} />
-              <span>No supported CSV tables were found in this archive.</span>
+              <span>No supported dataset tables were found in this upload.</span>
             </div>
           )}
 

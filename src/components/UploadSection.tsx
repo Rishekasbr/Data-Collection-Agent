@@ -1,8 +1,11 @@
 import { useRef, useState, useCallback } from 'react';
 import type { UploadedFile } from '../types';
-import { isValidZip, formatFileSize } from '../utils/zipExtractor';
-import { MAX_UPLOAD_FILES, MAX_ARCHIVE_SIZE } from '../config';
+import { formatFileSize } from '../utils/zipExtractor';
+import { getFileExtension, isSupportedDatasetExtension } from '../utils/datasetFileParser';
+import { DATASET_FILE_ACCEPT, MAX_UPLOAD_FILES, MAX_ARCHIVE_SIZE } from '../config';
 import { IconUpload, IconFile, IconX, IconTrash } from './Icons';
+import { PageContainer } from './PageContainer';
+import { PageHeader } from './PageHeader';
 
 interface UploadSectionProps {
   files: UploadedFile[];
@@ -67,9 +70,10 @@ export function UploadSection({
         };
 
         // Extension check
-        if (!file.name.toLowerCase().endsWith('.zip')) {
+        if (!isSupportedDatasetExtension(file.name)) {
+          const ext = getFileExtension(file.name);
           uploadedFile.status = 'invalid';
-          uploadedFile.validationError = `"${file.name}" is not a ZIP file. Only .zip files are supported.`;
+          uploadedFile.validationError = `Skipped "${file.name}": unsupported file type "${ext || 'no extension'}". Accepted: ZIP, CSV, TSV, TXT, JSON, JSONL, NDJSON, XLSX, XLS.`;
           filesToAdd.push(uploadedFile);
           existingFingerprints.add(fp);
           continue;
@@ -78,7 +82,7 @@ export function UploadSection({
         // Size check
         if (file.size > MAX_ARCHIVE_SIZE) {
           uploadedFile.status = 'invalid';
-          uploadedFile.validationError = `File exceeds the maximum archive size of ${(MAX_ARCHIVE_SIZE / 1024 / 1024).toFixed(0)} MB.`;
+          uploadedFile.validationError = `File exceeds the maximum size of ${(MAX_ARCHIVE_SIZE / 1024 / 1024).toFixed(0)} MB.`;
           filesToAdd.push(uploadedFile);
           existingFingerprints.add(fp);
           continue;
@@ -87,18 +91,7 @@ export function UploadSection({
         // Empty file check
         if (file.size === 0) {
           uploadedFile.status = 'invalid';
-          uploadedFile.validationError = 'File is empty (0 bytes).';
-          filesToAdd.push(uploadedFile);
-          existingFingerprints.add(fp);
-          continue;
-        }
-
-        // ZIP magic number check
-        const isZip = await isValidZip(file);
-        if (!isZip) {
-          uploadedFile.status = 'invalid';
-          uploadedFile.validationError =
-            'File does not contain valid ZIP data. The file header does not match the ZIP format.';
+          uploadedFile.validationError = 'File is empty (0 bytes) and was skipped.';
           filesToAdd.push(uploadedFile);
           existingFingerprints.add(fp);
           continue;
@@ -166,18 +159,12 @@ export function UploadSection({
   const canProcess = validFiles.length > 0 && !isProcessing;
 
   return (
-    <section className="section" id="upload-section">
-      <div className="section__header">
-        <h2 className="section__title">
-          <IconUpload className="section__title-icon" size={20} />
-          Upload ZIP Archives
-        </h2>
-      </div>
-      <p className="section__description">
-        Select or drag-and-drop up to {MAX_UPLOAD_FILES} ZIP archives containing
-        CSV datasets. Each archive will be extracted and its CSV tables
-        inspected.
-      </p>
+    <PageContainer id="upload-section">
+      <PageHeader
+        icon={<IconUpload size={20} />}
+        title="Upload ZIP, CSV, JSON or Excel files"
+        subtitle={`Select or drag-and-drop up to ${MAX_UPLOAD_FILES} ZIP, CSV, JSON or Excel files containing datasets. Each file will be extracted and its tables inspected.`}
+      />
 
       {/* Dropzone */}
       <div
@@ -188,7 +175,7 @@ export function UploadSection({
         onDragLeave={handleDragLeave}
         role="button"
         tabIndex={0}
-        aria-label="Upload ZIP files"
+        aria-label="Upload ZIP, CSV, JSON or Excel files"
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
@@ -198,18 +185,18 @@ export function UploadSection({
       >
         <IconUpload className="dropzone__icon" size={40} />
         <p className="dropzone__text">
-          <strong>Click to browse</strong> or drag and drop ZIP files here
+          <strong>Click to browse</strong> or drag and drop ZIP, CSV, JSON or Excel files here
         </p>
         <p className="dropzone__hint">
-          Accepts .zip files up to{' '}
-          {(MAX_ARCHIVE_SIZE / 1024 / 1024).toFixed(0)} MB each (up to {MAX_UPLOAD_FILES} archives)
+          Accepts .zip, .csv, .tsv, .txt, .json, .jsonl, .ndjson, .xlsx, .xls files up to{' '}
+          {(MAX_ARCHIVE_SIZE / 1024 / 1024).toFixed(0)} MB each (up to {MAX_UPLOAD_FILES} files)
         </p>
       </div>
 
       <input
         ref={inputRef}
         type="file"
-        accept=".zip"
+        accept={DATASET_FILE_ACCEPT}
         multiple
         style={{ display: 'none' }}
         onChange={handleInputChange}
@@ -290,17 +277,17 @@ export function UploadSection({
                 </>
               ) : unprocessedFiles.length > 0 ? (
                 hasResults ? (
-                  `Inspect ${unprocessedFiles.length} New Archive${unprocessedFiles.length !== 1 ? 's' : ''}`
+                  `Inspect ${unprocessedFiles.length} New File${unprocessedFiles.length !== 1 ? 's' : ''}`
                 ) : (
-                  `Inspect ${validFiles.length} Archive${validFiles.length !== 1 ? 's' : ''}`
+                  `Inspect ${validFiles.length} File${validFiles.length !== 1 ? 's' : ''}`
                 )
               ) : (
-                'Reprocess All Archives'
+                'Reprocess All Files'
               )}
             </button>
           </div>
         </div>
       )}
-    </section>
+    </PageContainer>
   );
 }

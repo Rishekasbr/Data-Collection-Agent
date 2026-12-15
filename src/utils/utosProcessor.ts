@@ -14,22 +14,138 @@ import type {
   UtosConsolidatedResult,
 } from '../types/utos';
 import {
-  MAX_ARCHIVE_SIZE,
-  MAX_EXTRACTED_SIZE,
-  MAX_EXTRACTED_FILES,
-  MAX_COMPRESSION_RATIO,
   resolveWebhookUrl,
-  WEBHOOK_TIMEOUT_MS,
+  APP_CONFIG,
 } from '../config';
+import { parseUploadedDatasetFile } from './datasetFileParser';
 
-// ─── Utility: Decode Uint8Array to string with BOM handling ─────────
-function decodeText(content: Uint8Array): string {
-  const decoder = new TextDecoder('utf-8', { fatal: false });
-  let text = decoder.decode(content);
-  if (text.charCodeAt(0) === 0xfeff) {
-    text = text.slice(1);
+export function normalizeWorkflowResult(input: unknown): import('../types/utos').WorkflowResultData | null {
+  const pending: unknown[] = [input];
+  const visited = new Set<unknown>();
+  let candidate: Record<string, unknown> | null = null;
+
+  while (pending.length > 0) {
+    const value = pending.shift();
+    if (value === null || value === undefined || visited.has(value)) continue;
+    visited.add(value);
+
+    if (typeof value === 'string') {
+      try {
+        pending.unshift(JSON.parse(value));
+      } catch {
+        continue;
+      }
+      continue;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) pending.push(item);
+      continue;
+    }
+    if (typeof value !== 'object') continue;
+
+    const objectValue = value as Record<string, unknown>;
+    if (objectValue.tables && typeof objectValue.tables === 'object' && !Array.isArray(objectValue.tables)) {
+      candidate = objectValue;
+      break;
+    }
+
+    for (const key of ['json', 'body', 'data', 'result', 'response', 'output', 'structured_dataset']) {
+      if (objectValue[key] !== undefined) pending.push(objectValue[key]);
+    }
   }
-  return text;
+
+  if (!candidate) return null;
+  const sourceTables = candidate.tables as Record<string, unknown>;
+  const tables = Object.fromEntries(
+    Object.entries(sourceTables)
+      .filter(([entity]) => entity !== '_meta')
+      .map(([entity, rows]) => [
+        entity,
+        Array.isArray(rows) ? rows.filter((row): row is Record<string, unknown> => Boolean(row) && typeof row === 'object' && !Array.isArray(row)) : [],
+      ])
+  );
+  const sourceColumns = candidate.columns && typeof candidate.columns === 'object'
+    ? candidate.columns as Record<string, unknown>
+    : {};
+  const columns = Object.fromEntries(Object.entries(tables).map(([entity, rows]) => [
+    entity,
+    Array.isArray(sourceColumns[entity])
+      ? (sourceColumns[entity] as unknown[]).map(String)
+      : [...new Set(rows.flatMap((row) => Object.keys(row)))],
+  ]));
+  const sourceParts = candidate.parts && typeof candidate.parts === 'object'
+    ? candidate.parts as Record<string, unknown>
+    : {};
+  const parts = Object.fromEntries(Object.entries(tables).map(([entity, rows]) => {
+    const providedParts = Array.isArray(sourceParts[entity])
+      ? (sourceParts[entity] as unknown[]).filter((part) => part && typeof part === 'object').map((part) => {
+          const item = part as Record<string, unknown>;
+          return {
+            source: String(item.source || entity),
+            n: Number.isFinite(Number(item.n)) ? Number(item.n) : 0,
+            cols: Array.isArray(item.cols) ? item.cols.map(String) : columns[entity],
+          };
+        })
+      : [];
+    return [entity, providedParts.length > 0 ? providedParts : [{ source: entity, n: rows.length, cols: columns[entity] }]];
+  }));
+  const sourceCounts = candidate.row_counts && typeof candidate.row_counts === 'object'
+    ? candidate.row_counts as Record<string, unknown>
+    : {};
+
+  return {
+    run_id: typeof candidate.run_id === 'string' ? candidate.run_id : undefined,
+    schema: candidate.schema && typeof candidate.schema === 'object' ? candidate.schema as Record<string, unknown> : {},
+    tables,
+    columns,
+    parts,
+    row_counts: Object.fromEntries(Object.entries(tables).map(([entity, rows]) => [
+      entity,
+      sourceCounts[entity] !== null && sourceCounts[entity] !== undefined && Number.isFinite(Number(sourceCounts[entity]))
+        ? Number(sourceCounts[entity])
+        : rows.length,
+    ])),
+    missing: Array.isArray(candidate.missing) ? candidate.missing : [],
+    warnings: Array.isArray(candidate.warnings) ? candidate.warnings : [],
+  };
+}
+
+function readWorkflowStatus(input: unknown, expected: string): boolean {
+  const pending: unknown[] = [input];
+  const seen = new Set<unknown>();
+  while (pending.length > 0) {
+    const value = pending.shift();
+    if (value === null || value === undefined || seen.has(value)) continue;
+    if (typeof value === 'string') {
+      seen.add(value);
+      try {
+        pending.unshift(JSON.parse(value));
+      } catch {
+        continue;
+      }
+      continue;
+    }
+    if (typeof value !== 'object') continue;
+    seen.add(value);
+    if (Array.isArray(value)) {
+      pending.push(...value);
+      continue;
+    }
+    const node = value as Record<string, unknown>;
+    if (node.status === expected) return true;
+    for (const key of ['json', 'body', 'data', 'result', 'response', 'output']) {
+      if (node[key] !== undefined) pending.push(node[key]);
+    }
+  }
+  return false;
+}
+
+export function isWorkflowAccepted(input: unknown): boolean {
+  return readWorkflowStatus(input, 'accepted');
+}
+
+export function isWorkflowPending(input: unknown): boolean {
+  return readWorkflowStatus(input, 'pending');
 }
 
 // ─── 1. Validate Schema JSON ────────────────────────────────────────
@@ -145,7 +261,7 @@ export function validateSchemaJson(
   };
 }
 
-// ─── 2. Extract and Prepare Datasets from ZIP ────────────────────────
+// ─── 2. Extract and Prepare Datasets from Uploaded Files ───────────
 const ZIP_MAGIC = [0x50, 0x4b, 0x03, 0x04]; // PK\x03\x04
 
 export async function isZipArchive(file: File): Promise<boolean> {
@@ -157,197 +273,38 @@ export async function isZipArchive(file: File): Promise<boolean> {
 export async function extractAndPrepareZip(
   file: File,
   onProgress?: (msg: string) => void,
-  abortSignal?: AbortSignal
+  abortSignal?: AbortSignal,
+  usedNames?: Set<string>
 ): Promise<{
   datasets: UtosExtractedDataset[];
   skippedOrFailed: UtosSkippedOrFailedFile[];
 }> {
-  if (file.size > MAX_ARCHIVE_SIZE) {
-    throw new Error(
-      `Archive "${file.name}" exceeds the maximum allowed size limit of ${(MAX_ARCHIVE_SIZE / 1024 / 1024).toFixed(0)} MB.`
-    );
-  }
+  const parsed = await parseUploadedDatasetFile(file, {
+    onProgress,
+    abortSignal,
+    usedNames,
+  });
 
-  if (!(await isZipArchive(file))) {
-    throw new Error(
-      `"${file.name}" is not a valid ZIP file. Header does not match PK zip signature.`
-    );
-  }
+  const datasets: UtosExtractedDataset[] = parsed.datasets.map((item) => ({
+    id: item.id,
+    datasetName: item.datasetName,
+    archiveFilename: item.archiveFilename,
+    relativePath: item.relativePath,
+    filename: item.filename,
+    format: item.format,
+    headers: item.headers,
+    totalRecords: item.totalRecords,
+    totalColumns: item.totalColumns,
+    rawContent: item.rawContent,
+    parsedRows: item.parsedRows,
+    parseStatus: item.parseStatus,
+    errorMessage: item.errorMessage,
+  }));
 
-  onProgress?.(`Reading ZIP archive "${file.name}"…`);
-
-  let zip: JSZip;
-  try {
-    zip = await JSZip.loadAsync(file);
-  } catch (err) {
-    throw new Error(
-      `Failed to decompress "${file.name}": ${err instanceof Error ? err.message : 'Corrupted or encrypted ZIP archive.'}`
-    );
-  }
-
-  const entries = Object.entries(zip.files);
-  if (entries.length === 0) {
-    throw new Error(`Archive "${file.name}" is empty.`);
-  }
-
-  const datasets: UtosExtractedDataset[] = [];
-  const skippedOrFailed: UtosSkippedOrFailedFile[] = [];
-  let totalExtractedBytes = 0;
-  let fileCount = 0;
-
-  for (const [path, entry] of entries) {
-    if (abortSignal?.aborted) {
-      throw new Error('Extraction cancelled by user.');
-    }
-
-    if (entry.dir) continue;
-
-    // Skip macOS metadata and hidden system files
-    if (path.startsWith('__MACOSX/') || path.includes('/._') || path.startsWith('._') || path.endsWith('.DS_Store')) {
-      continue;
-    }
-
-    const filename = path.split('/').pop() || path;
-    const ext = filename.includes('.') ? filename.split('.').pop()!.toLowerCase() : '';
-
-    fileCount++;
-    if (fileCount > MAX_EXTRACTED_FILES) {
-      throw new Error(
-        `Archive "${file.name}" contains more than ${MAX_EXTRACTED_FILES} files. Extraction halted for safety.`
-      );
-    }
-
-    onProgress?.(`Extracting ${filename}…`);
-
-    let contentBytes: Uint8Array;
-    try {
-      contentBytes = await entry.async('uint8array');
-    } catch {
-      skippedOrFailed.push({
-        path,
-        archive: file.name,
-        reason: 'Failed to decompress file entry from archive',
-      });
-      continue;
-    }
-
-    totalExtractedBytes += contentBytes.byteLength;
-    if (totalExtractedBytes > MAX_EXTRACTED_SIZE) {
-      throw new Error(
-        `Total extracted content exceeds the ${(MAX_EXTRACTED_SIZE / 1024 / 1024).toFixed(0)} MB safety limit.`
-      );
-    }
-
-    if (file.size > 0 && contentBytes.byteLength / file.size > MAX_COMPRESSION_RATIO) {
-      throw new Error(
-        `Suspicious compression ratio on "${path}". Potential ZIP bomb detected.`
-      );
-    }
-
-    const textContent = decodeText(contentBytes);
-    const uniqueId = `utos-${file.name}-${path}-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
-
-    // Parse according to detected file format
-    if (ext === 'csv' || ext === 'tsv' || ext === 'txt') {
-      try {
-        const delimiter = ext === 'tsv' ? '\t' : undefined;
-        const parsed = Papa.parse(textContent, {
-          delimiter,
-          header: true,
-          skipEmptyLines: false, // MANDATORY: preserve empty rows/values
-          dynamicTyping: false,  // preserve raw values losslessly
-        });
-
-        const headers = parsed.meta.fields || [];
-        const rows = (parsed.data as Record<string, unknown>[]) || [];
-
-        datasets.push({
-          id: uniqueId,
-          archiveFilename: file.name,
-          relativePath: path,
-          filename,
-          format: ext === 'tsv' ? 'tsv' : ext === 'txt' ? 'txt' : 'csv',
-          headers,
-          totalRecords: rows.length,
-          totalColumns: headers.length,
-          rawContent: textContent,
-          parsedRows: rows,
-          parseStatus: parsed.errors && parsed.errors.length > 0 ? 'warning' : 'valid',
-          errorMessage:
-            parsed.errors && parsed.errors.length > 0
-              ? parsed.errors.map((e) => e.message).slice(0, 3).join('; ')
-              : undefined,
-        });
-      } catch (parseErr) {
-        skippedOrFailed.push({
-          path,
-          archive: file.name,
-          reason: `CSV parsing failed: ${parseErr instanceof Error ? parseErr.message : 'Unknown error'}`,
-        });
-      }
-    } else if (ext === 'json') {
-      try {
-        const parsedJson = JSON.parse(textContent);
-        let rowCount = 0;
-        let headers: string[] = [];
-        let rows: Record<string, unknown>[] | undefined;
-
-        if (Array.isArray(parsedJson)) {
-          rowCount = parsedJson.length;
-          if (rowCount > 0 && typeof parsedJson[0] === 'object' && parsedJson[0] !== null) {
-            headers = Object.keys(parsedJson[0]);
-            rows = parsedJson as Record<string, unknown>[];
-          }
-        } else if (typeof parsedJson === 'object' && parsedJson !== null) {
-          headers = Object.keys(parsedJson);
-          rowCount = 1;
-        }
-
-        datasets.push({
-          id: uniqueId,
-          archiveFilename: file.name,
-          relativePath: path,
-          filename,
-          format: 'json',
-          headers,
-          totalRecords: rowCount,
-          totalColumns: headers.length,
-          rawContent: textContent,
-          parsedRows: rows,
-          parseStatus: 'valid',
-        });
-      } catch (jsonErr) {
-        skippedOrFailed.push({
-          path,
-          archive: file.name,
-          reason: `JSON parsing failed: ${jsonErr instanceof Error ? jsonErr.message : 'Malformed JSON'}`,
-        });
-      }
-    } else if (ext === 'sql') {
-      // SQL dump file: count statement lines and preserve complete content
-      const lines = textContent.split('\n');
-      datasets.push({
-        id: uniqueId,
-        archiveFilename: file.name,
-        relativePath: path,
-        filename,
-        format: 'sql',
-        headers: ['sql_statement'],
-        totalRecords: lines.length,
-        totalColumns: 1,
-        rawContent: textContent,
-        parseStatus: 'valid',
-      });
-    } else {
-      skippedOrFailed.push({
-        path,
-        archive: file.name,
-        reason: `Unsupported file extension ".${ext}". Supported formats: CSV, TSV, JSON, SQL, TXT.`,
-      });
-    }
-  }
-
-  return { datasets, skippedOrFailed };
+  return {
+    datasets,
+    skippedOrFailed: parsed.skipped,
+  };
 }
 
 // ─── 3. Match Datasets to Schema Entities ───────────────────────────
@@ -507,11 +464,47 @@ function extractReturnedRecordCount(responseBody: unknown): number | undefined {
   return undefined;
 }
 
+export function formatWebhookErrorMessage(
+  status: number | undefined,
+  responseBody: unknown,
+  rawText: string,
+  statusText?: string,
+  explicitError?: string
+): string {
+  if (status === 404) {
+    return 'Workflow webhook is not live. Publish the workflow and retry.';
+  }
+  const text = (explicitError || rawText || '').trim();
+  const looksLikeHtml = /<(?:!doctype|html|head|body|title|h1|h2|p|div|pre)\b/i.test(text);
+  if (looksLikeHtml) {
+    return status !== undefined
+      ? `HTTP ${status}${statusText ? ` ${statusText}` : ''}: Server returned an HTML error response.`
+      : 'Server returned an HTML error response.';
+  }
+  let detail = explicitError;
+  if (!detail && typeof responseBody === 'object' && responseBody !== null) {
+    const obj = responseBody as Record<string, unknown>;
+    const msg = obj.message || obj.error || obj.detail;
+    detail = typeof msg === 'string' && msg.trim() ? msg.trim() : JSON.stringify(responseBody);
+  }
+  if (!detail) {
+    detail = text || statusText || 'Webhook request failed.';
+  }
+  const compact = detail.replace(/\s+/g, ' ').trim();
+  const clipped = compact.length > 220 ? `${compact.slice(0, 217)}...` : compact;
+  return status !== undefined && !clipped.startsWith(`HTTP ${status}`) ? `HTTP ${status}: ${clipped}` : clipped;
+}
+
 // ─── 5. Submit to SNS Workbench Webhook ──────────────────────────────
 export async function submitUtosPayload(
   payload: UtosSubmissionPayload,
   targetWebhookUrl: string,
-  abortSignal?: AbortSignal
+  abortSignal?: AbortSignal,
+  hooks?: {
+    timeoutMs?: number;
+    onHttpResponse?: (status: number) => void;
+    onResponseBody?: (response: { status: number; rawBody: string; contentType: string; bytes: number }) => void | Promise<void>;
+  }
 ): Promise<UtosSubmissionResult> {
   const resolvedUrl = resolveWebhookUrl(targetWebhookUrl);
   if (!resolvedUrl.trim()) {
@@ -530,27 +523,35 @@ export async function submitUtosPayload(
   );
   console.log(`[U-to-S Webhook] Target endpoint: ${targetWebhookUrl} (resolved: ${resolvedUrl})`);
 
-  // Max payload limit check (100 MB generous limit to support full 50,000 records)
-  if (payloadBytes > 100 * 1024 * 1024) {
-    console.error(`[U-to-S Webhook] Payload size (${payloadMb.toFixed(2)} MB) exceeds 100 MB limit.`);
+  // Reject payloads above the configured transfer ceiling.
+  if (payloadBytes > APP_CONFIG.maxPayloadBytes) {
+    const maxPayloadMb = APP_CONFIG.maxPayloadBytes / (1024 * 1024);
+    console.error(`[U-to-S Webhook] Payload size (${payloadMb.toFixed(2)} MB) exceeds the configured ${maxPayloadMb.toFixed(2)} MB limit.`);
     return {
       status: 'error',
-      errorMessage: `Payload size (${payloadMb.toFixed(2)} MB) exceeds the 100 MB webhook transfer limit.`,
+      errorMessage: `Payload size (${payloadMb.toFixed(2)} MB) exceeds the configured ${maxPayloadMb.toFixed(2)} MB webhook transfer limit.`,
       payloadSizeBytes: payloadBytes,
       payloadSizeMb: parseFloat(payloadMb.toFixed(2)),
       submittedRecordCount: payload.metadata.total_records,
+      retryable: false,
       receivedAt: new Date().toISOString(),
     };
   }
 
   const controller = new AbortController();
+  const timeoutMs = hooks?.timeoutMs ?? APP_CONFIG.webhookTimeoutMs;
+  let timedOut = false;
+  let responseStatus: number | undefined;
+  let responseText = '';
+  let responseBodySize: number | undefined;
+  let responseParseMs = 0;
+  const requestStartedAt = performance.now();
   const timeoutId = setTimeout(() => {
+    timedOut = true;
     controller.abort();
-  }, WEBHOOK_TIMEOUT_MS);
-
-  if (abortSignal) {
-    abortSignal.addEventListener('abort', () => controller.abort());
-  }
+  }, timeoutMs);
+  const forwardAbort = () => controller.abort();
+  abortSignal?.addEventListener('abort', forwardAbort, { once: true });
 
   try {
     const res = await fetch(resolvedUrl, {
@@ -562,21 +563,30 @@ export async function submitUtosPayload(
       body: serialized,
       signal: controller.signal,
     });
-
-    clearTimeout(timeoutId);
+    responseStatus = res.status;
+    hooks?.onHttpResponse?.(res.status);
 
     const contentType = res.headers.get('content-type') || '';
-    let responseBody: unknown = null;
+    responseText = await res.text();
+    responseBodySize = new TextEncoder().encode(responseText).byteLength;
+    await hooks?.onResponseBody?.({
+      status: res.status,
+      rawBody: responseText,
+      contentType,
+      bytes: responseBodySize,
+    });
+    let responseBody: unknown = responseText;
 
-    if (contentType.includes('application/json')) {
+    if (contentType.toLowerCase().includes('application/json')) {
+      const parseStartedAt = performance.now();
       try {
-        responseBody = await res.json();
+        responseBody = JSON.parse(responseText);
       } catch {
-        responseBody = await res.text();
+        responseBody = responseText;
       }
-    } else {
-      responseBody = await res.text();
+      responseParseMs = performance.now() - parseStartedAt;
     }
+    console.info(`[U-to-S Webhook] HTTP ${res.status}; content-type: ${contentType || '(none)'}; body: ${responseBodySize} bytes; parse: ${responseParseMs.toFixed(1)} ms`);
 
     // Inspect actual response contract
     let isSuccess = res.ok;
@@ -623,19 +633,21 @@ export async function submitUtosPayload(
     const returnedCount = extractReturnedRecordCount(responseBody);
 
     if (!isSuccess || !res.ok) {
-      const errDetail =
-        errorMessage ||
-        (typeof responseBody === 'object' && responseBody !== null
-          ? JSON.stringify(responseBody)
-          : String(responseBody || res.statusText));
-      console.error(`[U-to-S Webhook] Request failed: HTTP ${res.status}: ${errDetail}`);
+      const shortMessage = formatWebhookErrorMessage(res.status, responseBody, responseText, res.statusText, errorMessage);
+      console.error(`[U-to-S Webhook] Request failed: ${shortMessage}`);
       return {
         status: 'error',
         httpStatus: res.status,
         failedNode,
         executionOutcome: 'failed',
-        errorMessage: `HTTP ${res.status}: ${errDetail}`,
+        errorMessage: shortMessage,
         responseBody,
+        rawResponseBody: responseText,
+        responseReceived: true,
+        retryable: APP_CONFIG.batchSending.retryableStatusCodes.includes(res.status),
+        responseBytes: responseBodySize,
+        responseParseMs,
+        responseDurationMs: performance.now() - requestStartedAt,
         payloadSizeBytes: payloadBytes,
         payloadSizeMb: parseFloat(payloadMb.toFixed(2)),
         submittedRecordCount: payload.metadata.total_records,
@@ -663,20 +675,19 @@ export async function submitUtosPayload(
 
       // Check if workflow returned transformation plan/response
       if (respObj.response) {
-        let parsedResp: unknown = respObj.response;
-        if (typeof parsedResp === 'string') {
-          try {
-            parsedResp = JSON.parse(
-              parsedResp.replace(/```(?:json)?\s*/g, '').replace(/```\s*$/g, '').trim()
-            );
-          } catch {
-            // Keep as string
-          }
-        }
         downloads.push({
           label: 'Workflow Transformation Plan & Response',
-          data: parsedResp,
+          data: respObj.response,
           filename: 'workflow_plan_output.json',
+        });
+        hasActualOutput = true;
+      }
+
+      if (respObj.tables && typeof respObj.tables === 'object' && !Array.isArray(respObj.tables)) {
+        downloads.push({
+          label: 'Workflow Structured Dataset',
+          data: respObj,
+          filename: 'structured_dataset.json',
         });
         hasActualOutput = true;
       }
@@ -731,6 +742,12 @@ export async function submitUtosPayload(
         executionOutcome: 'accepted_no_output',
         errorMessage: 'Workflow accepted, but final result has not been received.',
         responseBody,
+        rawResponseBody: responseText,
+        responseReceived: true,
+        retryable: false,
+        responseBytes: responseBodySize,
+        responseParseMs,
+        responseDurationMs: performance.now() - requestStartedAt,
         resultDownloads: downloads,
         payloadSizeBytes: payloadBytes,
         payloadSizeMb: parseFloat(payloadMb.toFixed(2)),
@@ -750,6 +767,12 @@ export async function submitUtosPayload(
       executionId,
       executionOutcome: 'completed_with_output',
       responseBody,
+      rawResponseBody: responseText,
+      responseReceived: true,
+      retryable: false,
+      responseBytes: responseBodySize,
+      responseParseMs,
+      responseDurationMs: performance.now() - requestStartedAt,
       resultDownloads: downloads,
       payloadSizeBytes: payloadBytes,
       payloadSizeMb: parseFloat(payloadMb.toFixed(2)),
@@ -758,18 +781,31 @@ export async function submitUtosPayload(
       receivedAt: new Date().toISOString(),
     };
   } catch (err) {
-    clearTimeout(timeoutId);
+    const retryableStatus =
+      responseStatus !== undefined &&
+      APP_CONFIG.batchSending.retryableStatusCodes.includes(responseStatus);
     if (err instanceof DOMException && err.name === 'AbortError') {
-      console.warn(`[U-to-S Webhook] Request timed out or was cancelled.`);
+      const userCancelled = Boolean(abortSignal?.aborted && !timedOut);
+      console.warn(`[U-to-S Webhook] Request timed out or was interrupted.`);
       return {
         status: 'error',
-        isTimeout: true,
-        executionOutcome: 'timeout',
-        errorMessage: `Request timed out or was cancelled after ${WEBHOOK_TIMEOUT_MS / 1000}s. The server may still be processing the workflow.`,
+        isTimeout: timedOut,
+        httpStatus: responseStatus,
+        responseReceived: responseStatus !== undefined,
+        rawResponseBody: responseText,
+        retryable: !userCancelled && (retryableStatus || timedOut || responseStatus === undefined),
+        cancelled: userCancelled,
+        executionOutcome: timedOut ? 'timeout' : 'error',
+        errorMessage: timedOut
+          ? `Request timed out after ${timeoutMs / 1000}s. The server may still be processing the workflow.`
+          : userCancelled
+          ? 'Request was cancelled. The server may still be processing the workflow.'
+          : 'Interrupted before a response.',
         payloadSizeBytes: payloadBytes,
         payloadSizeMb: parseFloat(payloadMb.toFixed(2)),
         submittedRecordCount: payload.metadata.total_records,
         receivedAt: new Date().toISOString(),
+        responseDurationMs: performance.now() - requestStartedAt,
       };
     }
     console.error(`[U-to-S Webhook] Network error:`, err);
@@ -777,11 +813,21 @@ export async function submitUtosPayload(
       status: 'error',
       executionOutcome: 'error',
       errorMessage: err instanceof Error ? err.message : 'Network error communicating with U-to-S webhook.',
+      httpStatus: responseStatus,
+      responseReceived: responseStatus !== undefined,
+      rawResponseBody: responseText,
+      retryable: retryableStatus || responseStatus === undefined,
+      responseBytes: responseBodySize,
+      responseParseMs,
       payloadSizeBytes: payloadBytes,
       payloadSizeMb: parseFloat(payloadMb.toFixed(2)),
       submittedRecordCount: payload.metadata.total_records,
       receivedAt: new Date().toISOString(),
+      responseDurationMs: performance.now() - requestStartedAt,
     };
+  } finally {
+    clearTimeout(timeoutId);
+    abortSignal?.removeEventListener('abort', forwardAbort);
   }
 }
 
@@ -790,7 +836,7 @@ export async function submitUtosPayload(
 export function planBatches(
   datasets: UtosExtractedDataset[],
   rawSchema: Record<string, unknown> | null,
-  targetBatchSize = 50000
+  targetBatchSize = APP_CONFIG.batchSize
 ): UtosBatch[] {
   const batches: UtosBatch[] = [];
   let batchIndex = 0;
@@ -837,8 +883,10 @@ export function planBatches(
 
     if (sourceRows.length === 0) {
       batchIndex++;
+      const batchId = `batch-${batchIndex}`;
       batches.push({
-        id: `batch-${dsIdx + 1}-1`,
+        id: batchId,
+        batchId,
         batchIndex,
         totalBatches: 0,
         sourceTableName,
@@ -872,8 +920,10 @@ export function planBatches(
 
         if (currentBatchRows.length > 0 && currentBatchRows.length + group.length > targetBatchSize) {
           batchIndex++;
+          const batchId = `batch-${batchIndex}`;
           batches.push({
-            id: `batch-${dsIdx + 1}-${localBatchNum}`,
+            id: batchId,
+            batchId,
             batchIndex,
             totalBatches: 0,
             sourceTableName,
@@ -898,8 +948,10 @@ export function planBatches(
       for (let i = 0; i < sourceRows.length; i += targetBatchSize) {
         const slice = sourceRows.slice(i, i + targetBatchSize);
         batchIndex++;
+        const batchId = `batch-${batchIndex}`;
         batches.push({
-          id: `batch-${dsIdx + 1}-${localBatchNum}`,
+          id: batchId,
+          batchId,
           batchIndex,
           totalBatches: 0,
           sourceTableName,
@@ -920,8 +972,10 @@ export function planBatches(
 
     if (currentBatchRows.length > 0) {
       batchIndex++;
+      const batchId = `batch-${batchIndex}`;
       batches.push({
-        id: `batch-${dsIdx + 1}-${localBatchNum}`,
+        id: batchId,
+        batchId,
         batchIndex,
         totalBatches: 0,
         sourceTableName,
@@ -949,16 +1003,15 @@ export function planBatches(
 
 export function buildBatchUtosPayload(
   schemaValidation: UtosSchemaValidation,
-  batch: UtosBatch
+  batch: UtosBatch,
+  runId: string
 ): UtosSubmissionPayload {
   if (!schemaValidation.rawSchema) {
     throw new Error('Cannot build payload without a valid consolidated schema.');
   }
 
-  // All actual source records in this batch (up to 50,000) are included in the webhook request.
-  // 100-row slicing is strictly restricted to UI previews, never in the outgoing payload.
+  // All actual source records in this batch are included in the webhook request.
   const allBatchRows = batch.records;
-  const fullCsvContent = Papa.unparse(allBatchRows);
 
   const datasetItem: UtosPreparedDatasetItem = {
     archive_filename: batch.sourceTableName,
@@ -975,11 +1028,6 @@ export function buildBatchUtosPayload(
     total_records: allBatchRows.length,
     column_count: allBatchRows.length > 0 ? Object.keys(allBatchRows[0]).length : 0,
     total_columns: allBatchRows.length > 0 ? Object.keys(allBatchRows[0]).length : 0,
-    raw_content: fullCsvContent,
-    content: fullCsvContent,
-    file_content: fullCsvContent,
-    parsed_data: allBatchRows,
-    data: allBatchRows,
     rows: allBatchRows,
     schema_mapping_hint: {
       entity_name: batch.targetEntityName,
@@ -989,10 +1037,13 @@ export function buildBatchUtosPayload(
   };
 
   return {
-    schema: schemaValidation.rawSchema,
     consolidated_schema: schemaValidation.rawSchema,
     datasets: [datasetItem],
-    source_datasets: [datasetItem],
+    run_id: runId,
+    dataset_name: batch.targetEntityName,
+    batch_index: batch.batchIndex,
+    total_batches: batch.totalBatches,
+    is_last: batch.batchIndex === batch.totalBatches,
     metadata: {
       total_archives: 1,
       total_datasets: 1,
@@ -1156,7 +1207,7 @@ export function transformAndValidateBatch(
     records: transformedRecords,
     unresolvedCount,
     inferredCount,
-    issues: issues.slice(0, 100),
+    validationIssues: issues.slice(0, 100),
   };
 }
 
@@ -1164,7 +1215,7 @@ export function transformAndValidateBatch(
 
 export function consolidateBatches(
   batches: UtosBatch[],
-  rawSchema: Record<string, unknown> | null
+  _rawSchema: Record<string, unknown> | null
 ): UtosConsolidatedResult {
   const tablesData: Record<string, Record<string, unknown>[]> = {};
   const entitySummaries: Record<string, UtosEntityValidationSummary> = {};
@@ -1257,6 +1308,17 @@ export function getInMemoryUtosJob(): UtosConsolidatedResult | null {
 
 export function setInMemoryUtosJob(job: UtosConsolidatedResult | null): void {
   memoryCachedJob = job;
+}
+
+export function clearUtosJob(): void {
+  try {
+    const activeJobId = localStorage.getItem('utos_active_job_id');
+    if (activeJobId) localStorage.removeItem(`${UTOS_STORAGE_PREFIX}${activeJobId}`);
+    localStorage.removeItem('utos_active_job_id');
+  } catch {
+    // Storage may be disabled; memory state still clears.
+  }
+  memoryCachedJob = null;
 }
 
 export function persistUtosJob(job: UtosConsolidatedResult): void {

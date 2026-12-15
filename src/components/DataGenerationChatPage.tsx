@@ -6,10 +6,11 @@ import {
   fetchMessages,
   saveMessage,
   fetchAllDatasetSources,
-  isSupabaseConfigured,
   type DataGenConversation,
   type DataGenMessage,
 } from '../utils/supabaseClient';
+import { PageContainer } from './PageContainer';
+import { PageHeader } from './PageHeader';
 import {
   DATA_COLLECTOR_WEBHOOK_URL,
   DATA_COLLECTOR_WEBHOOK_TEST_URL,
@@ -623,102 +624,86 @@ export function DataGenerationChatPage({
   const currentConv = conversations.find((c) => c.id === activeConversationId);
 
   return (
-    <div className="datagen-page-layout">
-      {/* ─── Left Conversations History Panel ─── */}
-      <aside className="datagen-history-sidebar">
-        <div className="datagen-history-header">
-          <div className="datagen-history-title">
-            <IconClock size={16} />
-            <span>Chat History</span>
+    <PageContainer id="data-gen-chat-page" className="datagen-container">
+      <PageHeader
+        icon={<IconMessageSquare size={20} />}
+        title="Data Generation Agent"
+        subtitle="Describe your domain requirements. The agent will discover relevant open datasets from Kaggle, Hugging Face, GitHub & Zenodo and register them in Supabase."
+        actions={
+          <div className="webhook-mode-toggle">
+            <button
+              type="button"
+              className={`webhook-mode-btn ${webhookMode === 'production' ? 'webhook-mode-btn--active' : ''}`}
+              onClick={() => setWebhookMode('production')}
+            >
+              Production
+            </button>
+            <button
+              type="button"
+              className={`webhook-mode-btn ${webhookMode === 'test' ? 'webhook-mode-btn--active' : ''}`}
+              onClick={() => setWebhookMode('test')}
+            >
+              Test
+            </button>
           </div>
-          <button
-            type="button"
-            className="btn btn--primary btn--xs"
-            onClick={handleNewChat}
-            id="btn-new-chat"
-          >
-            + New Chat
-          </button>
-        </div>
+        }
+      />
 
-        <div className="datagen-history-list">
-          {conversations.length === 0 ? (
-            <div className="datagen-history-empty">No conversations yet</div>
-          ) : (
-            conversations.map((c) => (
-              <div
-                key={c.id}
-                className={`datagen-history-item ${c.id === activeConversationId ? 'datagen-history-item--active' : ''}`}
-                onClick={() => setActiveConversationId(c.id)}
-              >
-                <div className="datagen-history-item__body">
-                  <span className="datagen-history-item__title">{c.title}</span>
-                  <span className="datagen-history-item__date">
-                    {new Date(c.updated_at).toLocaleDateString([], {
-                      month: 'short',
-                      day: 'numeric',
-                      hour: '2-digit',
-                      minute: '2-digit',
-                    })}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  className="datagen-history-delete-btn"
-                  onClick={(e) => handleDeleteChat(c.id, e)}
-                  title="Delete chat"
-                >
-                  <IconTrash size={12} />
-                </button>
-              </div>
-            ))
-          )}
-        </div>
-
-        <div className="datagen-history-footer">
-          <div className={`supabase-status-pill ${isSupabaseConfigured() ? 'supabase-status--connected' : 'supabase-status--local'}`}>
-            <span className="status-dot" />
-            <span>{isSupabaseConfigured() ? 'Supabase Connected' : 'Local Storage Mode'}</span>
-          </div>
-          {!isSupabaseConfigured() && (
-            <span className="supabase-status-note">Set VITE_SUPABASE_ANON_KEY to sync across devices</span>
-          )}
-        </div>
-      </aside>
-
-      {/* ─── Main Chat Interface ─── */}
-      <section className="datagen-chat-main">
-        {/* Chat Header */}
-        <div className="datagen-chat-header">
-          <div>
-            <h2 className="datagen-chat-title">
-              <IconMessageSquare size={18} className="section__title-icon" />
-              Data Generation Agent
-            </h2>
-            <p className="datagen-chat-subtitle">
-              Describe your domain requirements. The agent will discover relevant open datasets from Kaggle, Hugging Face, GitHub &amp; Zenodo and register them in Supabase.
-            </p>
-          </div>
-
-          <div className="datagen-chat-header-actions">
-            <div className="webhook-mode-toggle">
-              <button
-                type="button"
-                className={`webhook-mode-btn ${webhookMode === 'production' ? 'webhook-mode-btn--active' : ''}`}
-                onClick={() => setWebhookMode('production')}
-              >
-                Production
-              </button>
-              <button
-                type="button"
-                className={`webhook-mode-btn ${webhookMode === 'test' ? 'webhook-mode-btn--active' : ''}`}
-                onClick={() => setWebhookMode('test')}
-              >
-                Test
-              </button>
+      <div className="datagen-page-layout">
+        {/* ─── Left Conversations History Panel ─── */}
+        <aside className="datagen-history-sidebar">
+          <div className="datagen-history-header">
+            <div className="datagen-history-title">
+              <IconClock size={16} />
+              <span>Chat History</span>
             </div>
+            <button
+              type="button"
+              className="btn btn--primary btn--xs"
+              onClick={handleNewChat}
+              id="btn-new-chat"
+            >
+              + New Chat
+            </button>
           </div>
-        </div>
+
+          <div className="datagen-history-list">
+            {conversations.length === 0 ? (
+              <div className="datagen-history-empty">No conversations yet</div>
+            ) : (
+              conversations.map((c) => (
+                <div
+                  key={c.id}
+                  className={`datagen-history-item ${c.id === activeConversationId ? 'datagen-history-item--active' : ''}`}
+                  onClick={() => setActiveConversationId(c.id)}
+                >
+                  <div className="datagen-history-item__body">
+                    <span className="datagen-history-item__title">{c.title}</span>
+                    <span className="datagen-history-item__date">
+                      {new Date(c.updated_at).toLocaleDateString([], {
+                        month: 'short',
+                        day: 'numeric',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="datagen-history-delete-btn"
+                    onClick={(e) => handleDeleteChat(c.id, e)}
+                    title="Delete chat"
+                  >
+                    <IconTrash size={12} />
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        </aside>
+
+        {/* ─── Main Chat Interface ─── */}
+        <section className="datagen-chat-main">
 
         {/* Error Banner */}
         {errorBanner && (
@@ -920,6 +905,7 @@ export function DataGenerationChatPage({
           </div>
         </div>
       </section>
-    </div>
+      </div>
+    </PageContainer>
   );
 }

@@ -5,7 +5,7 @@ import { SAMPLE_ROW_COUNT } from '../config';
 
 // ─── BOM Detection ──────────────────────────────────────────────
 
-function stripBOM(text: string): string {
+export function stripBOM(text: string): string {
   if (text.charCodeAt(0) === 0xfeff) {
     return text.slice(1);
   }
@@ -14,7 +14,7 @@ function stripBOM(text: string): string {
 
 // ─── Decode Uint8Array to string ────────────────────────────────
 
-function decodeContent(content: Uint8Array): string {
+export function decodeTextContent(content: Uint8Array): string {
   const decoder = new TextDecoder('utf-8', { fatal: false });
   return stripBOM(decoder.decode(content));
 }
@@ -23,70 +23,218 @@ function decodeContent(content: Uint8Array): string {
 
 const COMMON_DELIMITERS = [',', '\t', ';', '|'];
 
-function detectDelimiter(text: string): string {
-  // Use a sample of the first few lines for detection
+export function detectDelimiter(text: string, filename = ''): string {
   const sample = text.slice(0, 8192);
-  let bestDelimiter = ',';
+  const lines = sample.split(/\r?\n/).filter((line) => line.trim().length > 0).slice(0, 5);
+  const firstLine = lines[0] || '';
+  const isTsv = filename.toLowerCase().endsWith('.tsv');
+  let bestDelimiter = isTsv ? '\t' : ',';
   let bestScore = -1;
 
   for (const delim of COMMON_DELIMITERS) {
-    // Count occurrences in the first line
-    const firstLine = sample.split('\n')[0] || '';
-    const count = firstLine.split(delim).length - 1;
-    if (count > bestScore) {
-      bestScore = count;
+    const count = lines.reduce((sum, line) => sum + (line.split(delim).length - 1), 0);
+    const firstLineCount = firstLine.split(delim).length - 1;
+    const score = count * 10 + firstLineCount;
+    if (score > bestScore && (count > 0 || !isTsv || delim === '\t')) {
+      bestScore = score;
       bestDelimiter = delim;
     }
   }
 
+  if (bestScore <= 0 && isTsv) return '\t';
   return bestDelimiter;
 }
 
-// ─── Parse a single CSV file ────────────────────────────────────
+function normalizeCell(cell: string): string {
+  const trimmed = cell.trim();
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed.slice(1, -1).replace(/""/g, '"').trim();
+  }
+  return trimmed;
+}
 
-export function parseCsvFile(extractedFile: ExtractedFile): TableInfo {
-  const { relativePath, filename } = extractedFile;
+function isLiteralDataCell(value: string): boolean {
+  const v = value.trim();
+  if (!v) return false;
+  if (/^-?[$€£₹]?\s*\d[\d,]*(?:\.\d+)?%?$/.test(v)) return true;
+  if (/^\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[T\s]\d{1,2}:\d{2}(?::\d{2})?.*)?$/.test(v)) return true;
+  if (/^\d{1,2}[/-]\d{1,2}[/-]\d{2,4}$/.test(v)) return true;
+  if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) return true;
+  if (/^https?:\/\//i.test(v)) return true;
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v)) return true;
+  if (/^(?:true|false)$/i.test(v)) return true;
+  return false;
+}
 
-  // Derive table name from filename (without .csv extension)
-  const tableName = filename.replace(/\.csv$/i, '');
+function isPivotYearHeaderRow(row0: string[]): boolean {
+  if (row0.length < 2) return false;
+  const firstIsIdentifier = /^[a-zA-Z_][a-zA-Z0-9_\s-]*$/.test(row0[0].trim());
+  if (!firstIsIdentifier) return false;
+  const restAreYearsOrIdentifiers = row0.slice(1).every((cell) => {
+    const trimmed = cell.trim();
+    if (/^(?:19|20)\d{2}$/.test(trimmed)) return true;
+    return !isLiteralDataCell(trimmed);
+  });
+  return restAreYearsOrIdentifiers;
+}
 
-  const text = decodeContent(extractedFile.content);
+function looksLikeHeaderlessRows(allRows: string[][]): boolean {
+  if (allRows.length === 0) return false;
+  const row0 = allRows[0];
+  if (row0.length === 0 || isPivotYearHeaderRow(row0)) return false;
+  return row0.some((cell) => isLiteralDataCell(cell));
+}
+
+/** Flatten any `__parsed_extra` arrays on object rows into `extra_1`, `extra_2`, ... */
+export function stripParsedExtraFromRows(
+  rows: Record<string, unknown>[]
+): { rows: Record<string, unknown>[]; extraColumns: string[]; hadExtra: boolean } {
+  let maxExtra = 0;
+  for (const row of rows) {
+    const extra = row.__parsed_extra;
+    if (Array.isArray(extra) && extra.length > maxExtra) {
+      maxExtra = extra.length;
+    }
+  }
+  if (maxExtra === 0) {
+    return { rows, extraColumns: [], hadExtra: false };
+  }
+  const extraColumns = Array.from({ length: maxExtra }, (_, i) => `extra_${i + 1}`);
+  const normalizedRows = rows.map((row) => {
+    const { __parsed_extra, ...rest } = row;
+    if (Array.isArray(__parsed_extra)) {
+      extraColumns.forEach((colName, idx) => {
+        if (idx < __parsed_extra.length) {
+          rest[colName] = __parsed_extra[idx];
+        }
+      });
+    }
+    return rest;
+  });
+  return { rows: normalizedRows, extraColumns, hadExtra: true };
+}
+
+export function buildTableInfoFromRecords(params: {
+  tableName: string;
+  filename: string;
+  relativePath: string;
+  columns: string[];
+  headerRow?: string[];
+  rows: Record<string, unknown>[];
+  detectedDelimiter?: string;
+  warnings?: string[];
+  duplicateHeaderNames?: string[];
+}): TableInfo {
+  const {
+    tableName,
+    filename,
+    relativePath,
+    columns,
+    rows,
+    detectedDelimiter = ',',
+    warnings = [],
+    duplicateHeaderNames = [],
+  } = params;
+  const headerRow = params.headerRow ? [...params.headerRow] : [...columns];
+  const hasDuplicateHeaders = duplicateHeaderNames.length > 0;
+  const sampleRows = rows.slice(0, SAMPLE_ROW_COUNT).map((row) => {
+    const obj: Record<string, string> = {};
+    for (const col of columns) {
+      const val = row[col];
+      obj[col] = val === null || val === undefined ? '' : String(val);
+    }
+    return obj;
+  });
+
+  return {
+    table_name: tableName,
+    original_filename: filename,
+    relative_path: relativePath,
+    column_count: columns.length,
+    columns: [...columns],
+    header_row: headerRow,
+    sample_rows: sampleRows,
+    sample_row_representation: 'object',
+    total_data_rows: rows.length,
+    parse_status: warnings.length > 0 ? 'warning' : 'success',
+    warnings: [...warnings],
+    excluded: false,
+    detected_delimiter: detectedDelimiter,
+    has_duplicate_headers: hasDuplicateHeaders,
+    duplicate_header_names: [...duplicateHeaderNames],
+  };
+}
+
+export interface DelimitedParseResult {
+  tableInfo: TableInfo;
+  rowObjects: Record<string, string>[];
+  rawText: string;
+  isEmpty: boolean;
+  format: 'csv' | 'tsv' | 'txt';
+}
+
+// ─── Parse a single delimited file (.csv / .tsv / .txt) ─────────
+
+export function parseDelimitedContent(
+  content: Uint8Array,
+  filename: string,
+  relativePath: string,
+  tableNameOverride?: string
+): DelimitedParseResult {
+  const lowerName = filename.toLowerCase();
+  const format: 'csv' | 'tsv' | 'txt' = lowerName.endsWith('.tsv')
+    ? 'tsv'
+    : lowerName.endsWith('.txt')
+    ? 'txt'
+    : 'csv';
+
+  // Derive table name from filename without extension unless overridden
+  const tableName = tableNameOverride || filename.replace(/\.(csv|tsv|txt)$/i, '');
+
+  const text = decodeTextContent(content);
   const warnings: string[] = [];
 
   // Handle empty files
   if (text.trim().length === 0) {
     return {
-      table_name: tableName,
-      original_filename: filename,
-      relative_path: relativePath,
-      column_count: 0,
-      columns: [],
-      header_row: [],
-      sample_rows: [],
-      total_data_rows: 0,
-      parse_status: 'warning',
-      warnings: ['File is empty — no headers or data found.'],
-      excluded: false,
-      detected_delimiter: ',',
-      has_duplicate_headers: false,
-      duplicate_header_names: [],
+      isEmpty: true,
+      format,
+      rawText: text,
+      rowObjects: [],
+      tableInfo: {
+        table_name: tableName,
+        original_filename: filename,
+        relative_path: relativePath,
+        column_count: 0,
+        columns: [],
+        header_row: [],
+        sample_rows: [],
+        total_data_rows: 0,
+        parse_status: 'warning',
+        warnings: ['File is empty — no headers or data found.'],
+        excluded: false,
+        detected_delimiter: format === 'tsv' ? '\t' : ',',
+        has_duplicate_headers: false,
+        duplicate_header_names: [],
+      },
     };
   }
 
-  // Detect delimiter
-  const detectedDelimiter = detectDelimiter(text);
+  // Detect delimiter (comma, tab, semicolon, pipe)
+  const detectedDelimiter = detectDelimiter(text, filename);
+  const delimiterPattern = detectedDelimiter.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const normalizedText = text.replace(new RegExp(`${delimiterPattern}[ \\t]+(?=")`, 'g'), detectedDelimiter);
 
-  // Parse with Papa Parse
-  const parseResult = Papa.parse(text, {
+  // Parse with Papa Parse (header: false preserves duplicate headers and allows clean headerless/ragged handling)
+  const parseResult = Papa.parse(normalizedText, {
     delimiter: detectedDelimiter,
-    header: false, // We'll handle headers manually to preserve duplicates
+    header: false,
     skipEmptyLines: false,
     quoteChar: '"',
     escapeChar: '"',
-    preview: 0, // parse all to get total count but we limit memory usage below
+    preview: 0,
   });
 
-  // Report parse errors
   if (parseResult.errors && parseResult.errors.length > 0) {
     for (const err of parseResult.errors) {
       const loc = err.row !== undefined ? ` (row ${err.row + 1})` : '';
@@ -94,39 +242,60 @@ export function parseCsvFile(extractedFile: ExtractedFile): TableInfo {
     }
   }
 
-  const allRows = parseResult.data as string[][];
-
-  // Filter out completely empty trailing rows
-  while (allRows.length > 0) {
-    const lastRow = allRows[allRows.length - 1];
-    if (lastRow.every((cell) => cell === '')) {
-      allRows.pop();
-    } else {
-      break;
-    }
-  }
+  const allRows = (parseResult.data as string[][])
+    .map((row) => row.map(normalizeCell))
+    .filter((row) => row.some((cell) => cell !== ''));
 
   if (allRows.length === 0) {
     return {
-      table_name: tableName,
-      original_filename: filename,
-      relative_path: relativePath,
-      column_count: 0,
-      columns: [],
-      header_row: [],
-      sample_rows: [],
-      total_data_rows: 0,
-      parse_status: 'warning',
-      warnings: ['File contains no parseable data.'],
-      excluded: false,
-      detected_delimiter: detectedDelimiter,
-      has_duplicate_headers: false,
-      duplicate_header_names: [],
+      isEmpty: true,
+      format,
+      rawText: text,
+      rowObjects: [],
+      tableInfo: {
+        table_name: tableName,
+        original_filename: filename,
+        relative_path: relativePath,
+        column_count: 0,
+        columns: [],
+        header_row: [],
+        sample_rows: [],
+        total_data_rows: 0,
+        parse_status: 'warning',
+        warnings: ['File contains no parseable data.'],
+        excluded: false,
+        detected_delimiter: detectedDelimiter,
+        has_duplicate_headers: false,
+        duplicate_header_names: [],
+      },
     };
   }
 
-  // First row is the header
-  const headerRow = allRows[0];
+  const isHeaderless = looksLikeHeaderlessRows(allRows);
+  let headerRow: string[];
+  let dataRows: string[][];
+
+  if (isHeaderless) {
+    const maxCols = Math.max(...allRows.map((r) => r.length));
+    headerRow = Array.from({ length: maxCols }, (_, idx) => `col_${idx + 1}`);
+    dataRows = allRows;
+    warnings.push(`No header row detected; generated ${maxCols} column name(s).`);
+  } else {
+    headerRow = [...allRows[0]];
+    dataRows = allRows.slice(1);
+    const maxNonEmptyWidth = dataRows.reduce((max, row) => {
+      if (row.length > max && row.slice(headerRow.length).some((cell) => cell !== '')) {
+        return row.length;
+      }
+      return max;
+    }, headerRow.length);
+    if (maxNonEmptyWidth > headerRow.length) {
+      for (let idx = headerRow.length; idx < maxNonEmptyWidth; idx++) {
+        headerRow.push(`extra_${idx - headerRow.length + 1}`);
+      }
+    }
+  }
+
   const columns = [...headerRow];
   const columnCount = columns.length;
 
@@ -147,15 +316,13 @@ export function parseCsvFile(extractedFile: ExtractedFile): TableInfo {
     );
   }
 
-  // Data rows (everything after header)
-  const dataRows = allRows.slice(1);
   const totalDataRows = dataRows.length;
 
   // Check for mismatched column counts in data rows
   const mismatchedRows: number[] = [];
   for (let i = 0; i < Math.min(dataRows.length, 100); i++) {
     if (dataRows[i].length !== columnCount) {
-      mismatchedRows.push(i + 2); // 1-indexed, +1 for header
+      mismatchedRows.push(isHeaderless ? i + 1 : i + 2);
     }
   }
   if (mismatchedRows.length > 0) {
@@ -166,6 +333,14 @@ export function parseCsvFile(extractedFile: ExtractedFile): TableInfo {
     );
   }
 
+  const rowObjects: Record<string, string>[] = dataRows.map((row) => {
+    const obj: Record<string, string> = {};
+    for (let i = 0; i < columnCount; i++) {
+      obj[columns[i]] = row[i] !== undefined ? row[i] : '';
+    }
+    return obj;
+  });
+
   // Sample rows: first SAMPLE_ROW_COUNT data rows
   const sampleDataRows = dataRows.slice(0, SAMPLE_ROW_COUNT);
 
@@ -173,16 +348,13 @@ export function parseCsvFile(extractedFile: ExtractedFile): TableInfo {
   let sampleRowRepresentation: 'object' | 'array' | undefined;
 
   if (hasDuplicateHeaders) {
-    // Use array representation for tables with duplicate headers
     sampleRows = sampleDataRows.map((row) => {
-      // Pad or trim row to match header length
       const normalizedRow = [...row];
       while (normalizedRow.length < columnCount) normalizedRow.push('');
       return normalizedRow.slice(0, columnCount);
     });
     sampleRowRepresentation = 'array';
   } else {
-    // Use object representation with column names as keys
     sampleRows = sampleDataRows.map((row) => {
       const obj: Record<string, string> = {};
       for (let i = 0; i < columnCount; i++) {
@@ -193,28 +365,37 @@ export function parseCsvFile(extractedFile: ExtractedFile): TableInfo {
     sampleRowRepresentation = 'object';
   }
 
-  const parseStatus =
-    warnings.length > 0
-      ? hasDuplicateHeaders || mismatchedRows.length > 10
-        ? 'warning'
-        : 'warning'
-      : 'success';
+  const parseStatus = warnings.length > 0 ? 'warning' : 'success';
 
   return {
-    table_name: tableName,
-    original_filename: filename,
-    relative_path: relativePath,
-    column_count: columnCount,
-    columns,
-    header_row: [...headerRow],
-    sample_rows: sampleRows,
-    sample_row_representation: sampleRowRepresentation,
-    total_data_rows: totalDataRows,
-    parse_status: parseStatus as 'success' | 'warning' | 'error',
-    warnings,
-    excluded: false,
-    detected_delimiter: detectedDelimiter,
-    has_duplicate_headers: hasDuplicateHeaders,
-    duplicate_header_names: duplicateHeaderNames,
+    isEmpty: false,
+    format,
+    rawText: text,
+    rowObjects,
+    tableInfo: {
+      table_name: tableName,
+      original_filename: filename,
+      relative_path: relativePath,
+      column_count: columnCount,
+      columns,
+      header_row: [...headerRow],
+      sample_rows: sampleRows,
+      sample_row_representation: sampleRowRepresentation,
+      total_data_rows: totalDataRows,
+      parse_status: parseStatus,
+      warnings,
+      excluded: false,
+      detected_delimiter: detectedDelimiter,
+      has_duplicate_headers: hasDuplicateHeaders,
+      duplicate_header_names: duplicateHeaderNames,
+    },
   };
+}
+
+export function parseCsvFile(extractedFile: ExtractedFile): TableInfo {
+  return parseDelimitedContent(
+    extractedFile.content,
+    extractedFile.filename,
+    extractedFile.relativePath
+  ).tableInfo;
 }

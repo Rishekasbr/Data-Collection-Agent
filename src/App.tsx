@@ -1,7 +1,6 @@
 import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
 import type { UploadedFile, DatasetInfo, SubmissionResult, UserRequirements, CollectionRunContext } from './types';
-import { extractZip } from './utils/zipExtractor';
-import { parseCsvFile } from './utils/csvParser';
+import { allocateDatasetName, parseUploadedDatasetFile, stripFileExtension } from './utils/datasetFileParser';
 import { Navbar } from './components/Navbar';
 import { Sidebar, type ActiveNavPage } from './components/Sidebar';
 import { DataGenerationChatPage, deriveTopicFromMessage } from './components/DataGenerationChatPage';
@@ -10,18 +9,30 @@ import { SchemaUploadPage } from './components/SchemaUploadPage';
 import { SchemaVisualisationPage } from './components/SchemaVisualisationPage';
 import { SchemaExplorerPage } from './components/SchemaExplorerPage';
 import { UtosDatasetGenerationPage } from './components/UtosDatasetGenerationPage';
-import { CorrectedStructuredDataPage } from './components/CorrectedStructuredDataPage';
+import { CorrectedStructuredDataPage } from './components/CorrectedStructuredDataPage.tsx';
 import {
   fetchSchemaRunsWithStatus,
   saveSchemaRun,
   type SchemaRunRecord,
 } from './utils/supabaseClient';
 import { normalizeConsolidatedSchema } from './utils/schemaNormalizer';
+import type { WorkflowResultEnvelope } from './types/utos';
+import {
+  clearWorkflowResult,
+  loadWorkflowResult,
+  restoreLatestWorkflowResult,
+  restoreUtosRun,
+  saveWorkflowResult,
+  setUtosRunResultSink,
+  subscribeUtosRun,
+  subscribeWorkflowResult,
+} from './utils/workflowResultStore';
 
 let datasetIdCounter = 1;
 
 function App() {
   const [activePage, setActivePage] = useState<ActiveNavPage>('data_gen_chat');
+  const [focusedDiagramEntity, setFocusedDiagramEntity] = useState<string | null>(null);
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [topicFilterForDatasets, setTopicFilterForDatasets] = useState<string>('');
   const [activeCollectionRun, setActiveCollectionRun] = useState<CollectionRunContext | null>(null);
@@ -58,7 +69,76 @@ function App() {
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [isLoadingHistory, setIsLoadingHistory] = useState<boolean>(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
+  const [workflowResult, setWorkflowResult] = useState<WorkflowResultEnvelope | null>(null);
+  const [workflowPersistenceError, setWorkflowPersistenceError] = useState<string | null>(null);
+  const workflowRevisionRef = useRef(0);
+  const lastAutoNavigatedRunIdRef = useRef<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+
+  const handleWorkflowResult = useCallback(async (envelope: WorkflowResultEnvelope | null) => {
+    workflowRevisionRef.current++;
+    setWorkflowPersistenceError(null);
+    if (!envelope) {
+      setWorkflowResult(null);
+      await clearWorkflowResult();
+      return;
+    }
+    setWorkflowResult(envelope);
+    try {
+      await saveWorkflowResult(envelope);
+      const verified = await loadWorkflowResult(envelope.result?.run_id);
+      const expectedEntities = Object.keys(envelope.result?.tables || {}).sort();
+      const storedEntities = Object.keys(verified?.result?.tables || {}).sort();
+      const verifiedResult = verified && JSON.stringify(expectedEntities) === JSON.stringify(storedEntities) &&
+        (envelope.result === null || expectedEntities.every((entity) =>
+          verified.result?.tables[entity]?.length === envelope.result?.tables[entity]?.length
+        ));
+      const verifiedRaw = envelope.rawResponse === undefined || verified?.rawResponse !== undefined;
+      if (!verified || !verifiedResult || !verifiedRaw) {
+        throw new Error('IndexedDB read-back did not match the saved workflow response.');
+      }
+      setWorkflowPersistenceError(null);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Could not persist the workflow result to IndexedDB.';
+      setWorkflowPersistenceError(message);
+      console.error('Workflow result remains available in memory but IndexedDB persistence failed.', error);
+    }
+  }, []);
+
+  useEffect(() => {
+    setUtosRunResultSink(handleWorkflowResult);
+    void restoreUtosRun();
+    void restoreLatestWorkflowResult();
+    const unsubResult = subscribeWorkflowResult(({ envelope, persistenceError }) => {
+      if (envelope !== undefined) setWorkflowResult(envelope);
+      if (persistenceError !== undefined) setWorkflowPersistenceError(persistenceError);
+    });
+    let isInitialRunEvent = true;
+    const unsubRun = subscribeUtosRun((snap) => {
+      if (!snap) {
+        lastAutoNavigatedRunIdRef.current = null;
+        isInitialRunEvent = false;
+        return;
+      }
+      if (isInitialRunEvent && snap.phase === 'completed' && snap.hasWorkflowResult) {
+        lastAutoNavigatedRunIdRef.current = snap.runId;
+        isInitialRunEvent = false;
+        return;
+      }
+      isInitialRunEvent = false;
+      const allSubmitted = snap.phase !== 'cancelled' && snap.batches.length > 0 && snap.batches.every(
+        (batch) => batch.status === 'completed' || batch.status === 'completed_unrecognized'
+      );
+      if (allSubmitted && lastAutoNavigatedRunIdRef.current !== snap.runId) {
+        lastAutoNavigatedRunIdRef.current = snap.runId;
+        setActivePage('corrected_structured_data');
+      }
+    });
+    return () => {
+      unsubResult();
+      unsubRun();
+    };
+  }, [handleWorkflowResult]);
 
   const loadHistory = useCallback(async () => {
     setIsLoadingHistory(true);
@@ -107,12 +187,21 @@ function App() {
     const controller = new AbortController();
     abortRef.current = controller;
     const total = filesToProcess.length;
+    const usedDatasetNames = new Set<string>(
+      datasets
+        .filter((d) => !filesToProcess.some((f) => f.name === d.original_zip_filename))
+        .map((d) => d.dataset_name)
+    );
+    const usedTableNames = new Set<string>();
 
     for (let i = 0; i < filesToProcess.length; i++) {
       if (controller.signal.aborted) break;
 
       const uploadedFile = filesToProcess[i];
-      const datasetName = uploadedFile.name.replace(/\.zip$/i, '');
+      const datasetName = allocateDatasetName(
+        stripFileExtension(uploadedFile.name),
+        usedDatasetNames
+      );
 
       setProcessingMessage(
         `Processing ${i + 1} of ${total}: ${uploadedFile.name}…`
@@ -132,52 +221,28 @@ function App() {
       };
 
       try {
-        const extraction = await extractZip(
-          uploadedFile.file,
-          (msg) => setProcessingMessage(`[${i + 1}/${total}] ${msg}`),
-          controller.signal
-        );
+        const parsed = await parseUploadedDatasetFile(uploadedFile.file, {
+          onProgress: (msg) => setProcessingMessage(`[${i + 1}/${total}] ${msg}`),
+          abortSignal: controller.signal,
+          usedNames: usedTableNames,
+        });
 
         if (controller.signal.aborted) break;
 
-        datasetInfo.skipped_files = extraction.skippedFiles;
-        datasetInfo.nested_archives = extraction.nestedArchives;
-        datasetInfo.processing_status = 'parsing';
+        datasetInfo.skipped_files = parsed.skippedFiles;
+        datasetInfo.nested_archives = parsed.nestedArchives;
+        datasetInfo.tables = parsed.datasets.map((item) => item.tableInfo);
+        datasetInfo.table_count = datasetInfo.tables.length;
 
-        setProcessingMessage(
-          `[${i + 1}/${total}] Parsing ${extraction.csvFiles.length} CSV file${extraction.csvFiles.length !== 1 ? 's' : ''}…`
-        );
-
-        for (const csvFile of extraction.csvFiles) {
-          if (controller.signal.aborted) break;
-
-          try {
-            const tableInfo = parseCsvFile(csvFile);
-            datasetInfo.tables.push(tableInfo);
-          } catch (err) {
-            datasetInfo.tables.push({
-              table_name: csvFile.filename.replace(/\.csv$/i, ''),
-              original_filename: csvFile.filename,
-              relative_path: csvFile.relativePath,
-              column_count: 0,
-              columns: [],
-              header_row: [],
-              sample_rows: [],
-              total_data_rows: 0,
-              parse_status: 'error',
-              warnings: [
-                `Failed to parse: ${err instanceof Error ? err.message : 'Unknown error'}`,
-              ],
-              excluded: false,
-              detected_delimiter: ',',
-              has_duplicate_headers: false,
-              duplicate_header_names: [],
-            });
+        if (parsed.errors.length > 0 && datasetInfo.tables.length === 0) {
+          datasetInfo.processing_status = 'error';
+          datasetInfo.processing_error = parsed.errors[0];
+        } else {
+          datasetInfo.processing_status = 'complete';
+          if (parsed.errors.length > 0) {
+            datasetInfo.processing_error = parsed.errors.join(' | ');
           }
         }
-
-        datasetInfo.table_count = datasetInfo.tables.length;
-        datasetInfo.processing_status = 'complete';
       } catch (err) {
         if (controller.signal.aborted) {
           datasetInfo.processing_status = 'cancelled';
@@ -394,7 +459,12 @@ function App() {
       {/* ─── Persistent Left Sidebar ─── */}
       <Sidebar
         activePage={activePage}
-        onNavigate={setActivePage}
+        onNavigate={(page) => {
+          if (page !== 'schema_gen_visualisation') {
+            setFocusedDiagramEntity(null);
+          }
+          setActivePage(page);
+        }}
         schemaReady={Boolean(activeRawData)}
         uploadedDatasetCount={datasets.filter((d) => !d.excluded).length}
         isOpenMobile={isMobileSidebarOpen}
@@ -502,6 +572,7 @@ function App() {
               historyError={historyError}
               onRetryLoadHistory={loadHistory}
               onNavigateToUpload={() => setActivePage('schema_gen_upload')}
+              focusedEntityName={focusedDiagramEntity}
             />
           )}
 
@@ -518,6 +589,10 @@ function App() {
               historyError={historyError}
               onRetryLoadHistory={loadHistory}
               onNavigateToUpload={() => setActivePage('schema_gen_upload')}
+              onOpenDiagram={(entityName) => {
+                setFocusedDiagramEntity(entityName);
+                setActivePage('schema_gen_visualisation');
+              }}
             />
           )}
 
@@ -525,6 +600,7 @@ function App() {
           {activePage === 'utos_dataset_generation' && (
             <UtosDatasetGenerationPage
               onNavigateToCorrectedData={() => setActivePage('corrected_structured_data')}
+              onWorkflowResult={handleWorkflowResult}
             />
           )}
 
@@ -532,6 +608,9 @@ function App() {
           {activePage === 'corrected_structured_data' && (
             <CorrectedStructuredDataPage
               onNavigateToUtos={() => setActivePage('utos_dataset_generation')}
+              workflowEnvelope={workflowResult}
+              onWorkflowResult={handleWorkflowResult}
+              persistenceError={workflowPersistenceError}
             />
           )}
         </main>

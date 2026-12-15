@@ -1,7 +1,7 @@
 # DATASET DISCOVERY & SCHEMA GENERATION PLATFORM
 ## Project Technical Documentation
 
-**Project:** Agent Workbench – Dataset Schema Inspector  
+**Project:** Data Orchestrator – Dataset Schema Inspector  
 **Document Date:** 13 October 2026  
 **Modules:** Data Generation Agent and Schema Generation Agent  
 
@@ -24,7 +24,7 @@ The exported workflows and current UI indicate the use of the following componen
 - **Dataset search:** Tavily web search.
 - **Source processing:** JavaScript code nodes and HTTP requests.
 - **Data storage:** Supabase, with a PostgreSQL insert operation in the dataset collection workflow.
-- **User interface:** Agent Workbench / Dataset Schema Inspector, running locally at the time of the screenshots.
+- **User interface:** Data Orchestrator / Dataset Schema Inspector, running locally at the time of the screenshots.
 - **Supported discovery platforms:** Kaggle, Hugging Face, GitHub, and Zenodo.
 
 > **Note:** These are the integrations visible in the exported workflows. Production deployment details and additional infrastructure are not established by the available screenshots and workflow exports.
@@ -237,6 +237,6 @@ Dataset discovery is dependent on search relevance, platform accessibility, sour
 ## 7. Conclusion
 The project combines dataset discovery with schema analysis in a single interface. The Data Generation Agent supports natural-language dataset discovery across Kaggle, Hugging Face, GitHub, and Zenodo, while the Schema Generation Agent cleans dataset metadata, consolidates schema information, and presents entities, columns, mappings, and relationships visually.
 
-The Agent Workbench UI brings these capabilities together through chat history, collection summaries, dataset access, upload options, schema metrics, an interactive ER diagram, a table-and-column explorer, and run-inspection controls.
+The Data Orchestrator UI brings these capabilities together through chat history, collection summaries, dataset access, upload options, schema metrics, an interactive ER diagram, a table-and-column explorer, and run-inspection controls.
 
 The current implementation provides a foundation for reducing manual dataset discovery and schema inspection effort. Further validation of source accessibility, result relevance, schema completeness, and relationship accuracy will help establish reliability across a wider range of real-world datasets.

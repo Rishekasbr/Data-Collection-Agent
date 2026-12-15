@@ -1,30 +1,33 @@
 import { useState, useCallback, useRef, useMemo, useEffect } from 'react';
 import type {
-  UtosSchemaValidation,
-  UtosExtractedDataset,
-  UtosSkippedOrFailedFile,
   UtosPreparationReport,
-  UtosSubmissionResult,
   UtosWorkflowStage,
-  UtosBatch,
-  UtosConsolidatedResult,
+  WorkflowResultEnvelope,
 } from '../types/utos';
+import { APP_CONFIG, DATASET_FILE_ACCEPT, UTOS_WEBHOOK_URL, UTOS_WEBHOOK_TEST_URL } from '../config';
 import {
-  validateSchemaJson,
-  extractAndPrepareZip,
-  matchDatasetsToSchema,
-  buildUtosPayload,
-  buildBatchUtosPayload,
-  submitUtosPayload,
-  planBatches,
-  transformAndValidateBatch,
-  consolidateBatches,
-  persistUtosJob,
-  loadUtosJob,
-  downloadTableCsv,
-  downloadConsolidatedZip,
-} from '../utils/utosProcessor';
-import { UTOS_WEBHOOK_URL, UTOS_WEBHOOK_TEST_URL } from '../config';
+  cancelUtosRun,
+  checkUtosSupabaseResult,
+  getUtosRunSnapshot,
+  retryFailedUtosBatches,
+  setUtosRunResultSink,
+  subscribeUtosRun,
+  subscribeWorkflowResult,
+  type UtosRunSnapshot,
+} from '../utils/workflowResultStore';
+import {
+  addUtosZipFiles,
+  clearUtosSelection,
+  extractUtosZips,
+  getUtosSelectionSnapshot,
+  hydrateUtosSelection,
+  removeUtosSchema,
+  removeUtosZip,
+  setUtosSchemaFile,
+  startUtosRun,
+  subscribeUtosSelection,
+  type UtosSelectionSnapshot,
+} from '../utils/utosSelectionStore';
 import {
   IconSparkles,
   IconUpload,
@@ -41,212 +44,108 @@ import {
   IconLink,
   IconInfo,
 } from './Icons';
-
-interface SelectedZipFile {
-  id: string;
-  file: File;
-  name: string;
-  size: number;
-}
+import { PageContainer } from './PageContainer';
+import { PageHeader } from './PageHeader';
 
 export interface UtosDatasetGenerationPageProps {
   onNavigateToCorrectedData?: () => void;
+  onWorkflowResult?: (envelope: WorkflowResultEnvelope | null) => Promise<void>;
 }
 
 export function UtosDatasetGenerationPage({
   onNavigateToCorrectedData,
+  onWorkflowResult,
 }: UtosDatasetGenerationPageProps = {}) {
   // Webhook environment toggle - default to production for active continuous webhook listening
   const [webhookMode, setWebhookMode] = useState<'production' | 'test'>('production');
   const activeWebhookUrl = webhookMode === 'production' ? UTOS_WEBHOOK_URL : UTOS_WEBHOOK_TEST_URL;
 
-  // Batch Processing & Results State
-  const [batches, setBatches] = useState<UtosBatch[]>([]);
-  const [activeBatchIndex, setActiveBatchIndex] = useState<number>(-1);
-  const [consolidatedResult, setConsolidatedResult] = useState<UtosConsolidatedResult | null>(null);
-  const [selectedPreviewTable, setSelectedPreviewTable] = useState<string>('');
-  const [previewPage, setPreviewPage] = useState<number>(1);
-  const previewPageSize = 10;
-  const [isRetryingFailed, setIsRetryingFailed] = useState<boolean>(false);
-  const [isDownloadingZip, setIsDownloadingZip] = useState<boolean>(false);
-
-
-  // In-flight submission elapsed timer
+  const [runSnapshot, setRunSnapshot] = useState<UtosRunSnapshot | null>(() => getUtosRunSnapshot());
+  const [isFillActive, setIsFillActive] = useState(false);
+  const cancellingRef = useRef(false);
+  const [showRunLog, setShowRunLog] = useState(false);
   const [submissionElapsedSeconds, setSubmissionElapsedSeconds] = useState(0);
 
-  // Workflow Execution Stage Tracking
-  const [currentStage, setCurrentStage] = useState<UtosWorkflowStage>('idle');
+  useEffect(() => {
+    if (onWorkflowResult) setUtosRunResultSink(onWorkflowResult);
+  }, [onWorkflowResult]);
 
-  // ─── Section A: Schema State ───
-  const [schemaValidation, setSchemaValidation] = useState<UtosSchemaValidation | null>(null);
+  useEffect(() => subscribeUtosRun(setRunSnapshot), []);
+  useEffect(
+    () =>
+      subscribeWorkflowResult(({ fillProgress }) => {
+        if (fillProgress !== undefined) setIsFillActive(Boolean(fillProgress.isFilling));
+      }),
+    []
+  );
+
+  // ─── Selection state (module store, survives navigation & refresh) ───
+  const [selection, setSelection] = useState<UtosSelectionSnapshot>(() => getUtosSelectionSnapshot());
+  useEffect(() => subscribeUtosSelection(setSelection), []);
+  useEffect(() => {
+    void hydrateUtosSelection();
+  }, []);
+  const schemaValidation = selection.schema;
+  const selectedZips = selection.zips;
+  const extractedDatasets = selection.datasets;
+  const skippedFiles = selection.skipped;
+  const preparationResult = selection.preparationResult;
+  const isPreparing = selection.isPreparing;
+  const isExtracting = selection.isExtracting;
+  const extractionProgress = selection.extractionProgress;
+
+  const batches = runSnapshot?.batches ?? [];
+  const batchAttemptLog = runSnapshot?.logs ?? [];
+  const orderedBatches = useMemo(
+    () => [...batches].sort((a, b) => a.batchIndex - b.batchIndex),
+    [batches]
+  );
+  const activeBatchIndex = orderedBatches.findIndex((batch) => batch.batchId === runSnapshot?.activeBatchId);
+  const rawWorkflowResponse = runSnapshot?.rawWorkflowResponse ?? null;
+  const showUnrecognizedResponse = Boolean(runSnapshot?.showUnrecognized);
+  const hasWorkflowResult = Boolean(runSnapshot?.hasWorkflowResult);
+  const retryNotice = runSnapshot?.notice ?? '';
+  const isRetryingFailed = Boolean(runSnapshot?.retrying);
+  const isCheckingResult = Boolean(runSnapshot?.checkingResult);
+  const isPollTimedOut = runSnapshot?.phase === 'poll_timeout';
+  const isRunActive =
+    runSnapshot?.phase === 'sending_batches' ||
+    runSnapshot?.phase === 'workflow_processing' ||
+    runSnapshot?.phase === 'fetching_results' ||
+    isFillActive;
+  const isSubmitting = isPreparing ||
+    runSnapshot?.phase === 'sending_batches' ||
+    runSnapshot?.phase === 'workflow_processing' ||
+    runSnapshot?.phase === 'fetching_results';
+  const submissionResult = runSnapshot?.submissionResult ?? preparationResult;
+  const currentStage: UtosWorkflowStage = runSnapshot?.stage ?? (preparationResult ? 'failed' : 'idle');
+  const finalBatch = orderedBatches.find((batch) => batch.batchIndex === batch.totalBatches);
+
+  // ─── Section A: Schema State (state lives in the persistent store) ───
   const schemaInputRef = useRef<HTMLInputElement | null>(null);
   const [isSchemaDragging, setIsSchemaDragging] = useState(false);
 
-  // ─── Section B: ZIP Files State ───
-  const [selectedZips, setSelectedZips] = useState<SelectedZipFile[]>([]);
+  // ─── Section B: ZIP Files State (state lives in the persistent store) ───
   const zipInputRef = useRef<HTMLInputElement | null>(null);
   const [isZipDragging, setIsZipDragging] = useState(false);
 
-  // ─── Section C: Extracted Datasets & Report State ───
-  const [extractedDatasets, setExtractedDatasets] = useState<UtosExtractedDataset[]>([]);
-  const [skippedFiles, setSkippedFiles] = useState<UtosSkippedOrFailedFile[]>([]);
-  const [isExtracting, setIsExtracting] = useState(false);
-  const [extractionProgress, setExtractionProgress] = useState({ current: 0, total: 0, message: '' });
-  const extractionAbortRef = useRef<AbortController | null>(null);
-
-  // ─── Section D: Submission State ───
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [submissionResult, setSubmissionResult] = useState<UtosSubmissionResult | null>(null);
   const [showRawResponseModal, setShowRawResponseModal] = useState(false);
-  const submissionAbortRef = useRef<AbortController | null>(null);
 
-  // In-flight elapsed timer effect with evidence-based stage progression
+  const runClock = isSubmitting;
   useEffect(() => {
-    let interval: ReturnType<typeof setInterval>;
-    if (isSubmitting) {
-      interval = setInterval(() => {
-        setSubmissionElapsedSeconds((prev) => {
-          const next = prev + 1;
-          // When 15s+ elapse while running, we know the workflow has moved into dataset processing
-          if (next >= 15) {
-            setCurrentStage((stage) => (stage === 'workflow_running' ? 'processing_datasets' : stage));
-          }
-          return next;
-        });
-      }, 1000);
-    }
-    return () => {
-      if (interval) clearInterval(interval);
+    if (!runClock) return;
+    const startedAt = runSnapshot?.startedAtMs ?? Date.now();
+    const tick = () => {
+      setSubmissionElapsedSeconds(Math.max(0, Math.floor((Date.now() - startedAt) / APP_CONFIG.submissionTimerTickMs)));
     };
-  }, [isSubmitting]);
+    tick();
+    const interval = setInterval(tick, APP_CONFIG.submissionTimerTickMs);
+    return () => clearInterval(interval);
+  }, [runClock, runSnapshot?.startedAtMs]);
 
-  // ─── Extraction Helper ───
-  const extractZipFiles = useCallback(
-    async (zips: SelectedZipFile[]) => {
-      if (zips.length === 0) return [];
-
-      setIsExtracting(true);
-      setExtractionProgress({ current: 0, total: zips.length, message: 'Starting extraction…' });
-
-      const controller = new AbortController();
-      extractionAbortRef.current = controller;
-
-      const allExtracted: UtosExtractedDataset[] = [];
-      const allSkipped: UtosSkippedOrFailedFile[] = [];
-
-      for (let i = 0; i < zips.length; i++) {
-        if (controller.signal.aborted) break;
-
-        const item = zips[i];
-        setExtractionProgress({
-          current: i + 1,
-          total: zips.length,
-          message: `Extracting ${item.name} (${i + 1}/${zips.length})…`,
-        });
-
-        try {
-          const res = await extractAndPrepareZip(
-            item.file,
-            (msg) =>
-              setExtractionProgress((prev) => ({
-                ...prev,
-                message: `[${i + 1}/${zips.length}] ${msg}`,
-              })),
-            controller.signal
-          );
-
-          allExtracted.push(...res.datasets);
-          allSkipped.push(...res.skippedOrFailed);
-        } catch (err) {
-          allSkipped.push({
-            path: item.name,
-            archive: item.name,
-            reason: err instanceof Error ? err.message : 'Extraction failure',
-          });
-        }
-      }
-
-      // Match with schema if already loaded
-      const matched = matchDatasetsToSchema(allExtracted, schemaValidation?.rawSchema || null);
-      setExtractedDatasets(matched);
-      setSkippedFiles(allSkipped);
-      setIsExtracting(false);
-      return matched;
-    },
-    [schemaValidation]
-  );
-
-  // Restore schema across browser refresh
-  useEffect(() => {
-    try {
-      const cached = sessionStorage.getItem('utos_cached_schema');
-      if (cached) {
-        const { text, name, size } = JSON.parse(cached);
-        if (text && name) {
-          const val = validateSchemaJson(text, name, size || 0);
-          setSchemaValidation(val);
-        }
-      }
-    } catch {
-      // Ignore parse or storage errors
-    }
-  }, []);
-
-  // Restore persisted U-to-S job results across browser refresh
-  useEffect(() => {
-    try {
-      const cachedJob = loadUtosJob();
-      if (cachedJob) {
-        setConsolidatedResult(cachedJob);
-        if (cachedJob.batches && cachedJob.batches.length > 0) {
-          setBatches(cachedJob.batches);
-        }
-        if (cachedJob.status === 'completed') {
-          setCurrentStage('completed');
-        }
-        const tableNames = Object.keys(cachedJob.tablesData || {});
-        if (tableNames.length > 0) {
-          setSelectedPreviewTable(tableNames[0]);
-        }
-      }
-    } catch {
-      // Ignore parse errors
-    }
-  }, []);
-
-  // ─── Schema Handlers ───
-  const handleSchemaFile = useCallback(async (file: File) => {
-    try {
-      const text = await file.text();
-      const val = validateSchemaJson(text, file.name, file.size);
-      setSchemaValidation(val);
-
-      try {
-        sessionStorage.setItem(
-          'utos_cached_schema',
-          JSON.stringify({ text, name: file.name, size: file.size })
-        );
-      } catch {
-        // Ignore storage quota
-      }
-
-      // Re-run matching with existing datasets if any
-      setExtractedDatasets((prev) => matchDatasetsToSchema(prev, val.rawSchema));
-    } catch (err) {
-      setSchemaValidation({
-        isValid: false,
-        rawSchema: null,
-        fileName: file.name,
-        fileSize: file.size,
-        entitiesCount: 0,
-        relationshipsCount: 0,
-        columnsCount: 0,
-        hasSourceMappings: false,
-        hasUncertainties: false,
-        validationErrors: [`Failed to read file: ${err instanceof Error ? err.message : 'Unknown read error'}`],
-        validationWarnings: [],
-      });
-    }
+  // ─── Schema Handlers (delegated to the persistent selection store) ───
+  const handleSchemaFile = useCallback((file: File) => {
+    void setUtosSchemaFile(file);
   }, []);
 
   const handleSchemaDrop = (e: React.DragEvent) => {
@@ -258,53 +157,14 @@ export function UtosDatasetGenerationPage({
   };
 
   const handleRemoveSchema = () => {
-    setSchemaValidation(null);
-    try {
-      sessionStorage.removeItem('utos_cached_schema');
-    } catch {
-      // Ignore
-    }
+    removeUtosSchema();
     if (schemaInputRef.current) schemaInputRef.current.value = '';
-    // Reset mapping hints on datasets
-    setExtractedDatasets((prev) =>
-      prev.map((d) => ({
-        ...d,
-        schemaMappingHint: undefined,
-      }))
-    );
   };
 
-  // ─── ZIP Handlers ───
-  const handleAddZips = useCallback(
-    (files: FileList | File[]) => {
-      const newFiles: SelectedZipFile[] = [];
-      Array.from(files).forEach((file) => {
-        if (file.name.toLowerCase().endsWith('.zip')) {
-          newFiles.push({
-            id: `zip-${file.name}-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-            file,
-            name: file.name,
-            size: file.size,
-          });
-        }
-      });
-
-      if (newFiles.length === 0) return;
-
-      setSelectedZips((prev) => {
-        // Deduplicate by name
-        const existingNames = new Set(prev.map((z) => z.name));
-        const filtered = newFiles.filter((z) => !existingNames.has(z.name));
-        const updated = [...prev, ...filtered];
-        // Automatically extract datasets on archive selection
-        setTimeout(() => {
-          extractZipFiles(updated);
-        }, 50);
-        return updated;
-      });
-    },
-    [extractZipFiles]
-  );
+  // ─── ZIP Handlers (delegated to the persistent selection store) ───
+  const handleAddZips = useCallback((files: FileList | File[]) => {
+    void addUtosZipFiles(files);
+  }, []);
 
   const handleZipDrop = (e: React.DragEvent) => {
     e.preventDefault();
@@ -314,16 +174,25 @@ export function UtosDatasetGenerationPage({
     }
   };
 
-  const handleRemoveZip = (id: string, name: string) => {
-    setSelectedZips((prev) => prev.filter((z) => z.id !== id));
-    // Remove extracted datasets that originated from this ZIP
-    setExtractedDatasets((prev) => prev.filter((d) => d.archiveFilename !== name));
-    setSkippedFiles((prev) => prev.filter((s) => s.archive !== name));
-  };
+  const handleRemoveZip = useCallback((id: string) => {
+    void removeUtosZip(id);
+  }, []);
 
   const handleExtractAllZips = useCallback(() => {
-    return extractZipFiles(selectedZips);
-  }, [extractZipFiles, selectedZips]);
+    return extractUtosZips();
+  }, []);
+
+  const handleStartNewRun = () => {
+    if (
+      !window.confirm(
+        'Start a new run? This clears the selected schema, source files, extracted datasets and the current run.'
+      )
+    ) {
+      return;
+    }
+    clearUtosSelection();
+    if (schemaInputRef.current) schemaInputRef.current.value = '';
+  };
 
   // ─── Preparation Report Summary ───
   const preparationReport: UtosPreparationReport = useMemo(() => {
@@ -345,12 +214,10 @@ export function UtosDatasetGenerationPage({
   // ─── Workflow Stages & State Helper ───
   const workflowStages: { id: UtosWorkflowStage; label: string; desc: string }[] = useMemo(
     () => [
-      { id: 'preparing_input', label: '1. Preparing input data', desc: 'Validating schema and extracting source datasets' },
-      { id: 'sending_request', label: '2. Sending request to SNS Workbench', desc: 'Delivering full schema JSON and source datasets' },
-      { id: 'workflow_running', label: '3. Workflow running', desc: 'Request acknowledged; workflow active on workbench' },
-      { id: 'processing_datasets', label: '4. Processing datasets', desc: 'Transforming source tables to schema entities' },
-      { id: 'validating_output', label: '5. Validating generated output', desc: 'Inspecting response for structured dataset artifacts' },
-      { id: 'completed', label: '6. Completed', desc: 'Structured dataset ready for download' },
+      { id: 'sending_request', label: '1. Sending batches', desc: 'Delivering schema and source batches to webhook' },
+      { id: 'workflow_running', label: '2. Waiting for workflow', desc: 'Waiting for workflow response or Storage fallback' },
+      { id: 'fetching_results', label: '3. Fetching tables', desc: 'Downloading generated table files' },
+      { id: 'completed', label: '4. Done', desc: 'Structured dataset is ready' },
     ],
     []
   );
@@ -358,47 +225,27 @@ export function UtosDatasetGenerationPage({
   const getStageState = useCallback(
     (stageId: UtosWorkflowStage): 'pending' | 'in_progress' | 'completed' | 'failed' => {
       const stageOrder: UtosWorkflowStage[] = [
-        'preparing_input',
         'sending_request',
         'workflow_running',
-        'processing_datasets',
-        'validating_output',
+        'fetching_results',
         'completed',
       ];
 
-      if (!isSubmitting && !submissionResult) return 'pending';
+      if (!isSubmitting && !isPollTimedOut && !submissionResult && !runSnapshot) return 'pending';
 
-      // If execution resulted in error / failure:
-      if (submissionResult?.status === 'error') {
-        const failedNodeLower = (submissionResult.failedNode || '').toLowerCase();
+      const phase = runSnapshot?.phase;
+      if (phase === 'cancelled') {
+        if (finalBatch?.status === 'completed') {
+          return stageId === 'sending_request' ? 'completed' : 'pending';
+        }
+        return 'pending';
+      }
+      if (phase === 'failed' || submissionResult?.status === 'error') {
         let errorStage: UtosWorkflowStage = 'workflow_running';
-
-        if (
-          failedNodeLower.includes('2') ||
-          failedNodeLower.includes('request') ||
-          failedNodeLower.includes('webhook') ||
-          submissionResult.httpStatus === 500 ||
-          submissionResult.httpStatus === 502 ||
-          submissionResult.httpStatus === 504 ||
-          submissionResult.isTimeout
-        ) {
-          errorStage = 'workflow_running';
-        } else if (
-          failedNodeLower.includes('3') ||
-          failedNodeLower.includes('dataset') ||
-          failedNodeLower.includes('process') ||
-          failedNodeLower.includes('extract')
-        ) {
-          errorStage = 'processing_datasets';
-        } else if (
-          failedNodeLower.includes('4') ||
-          failedNodeLower.includes('5') ||
-          failedNodeLower.includes('validate') ||
-          failedNodeLower.includes('output')
-        ) {
-          errorStage = 'validating_output';
-        } else if (currentStage !== 'failed' && currentStage !== 'idle') {
-          errorStage = currentStage;
+        if (finalBatch?.status === 'completed') {
+          errorStage = currentStage === 'fetching_results' ? 'fetching_results' : 'workflow_running';
+        } else if (batches.some((b) => b.status === 'failed' && b.batchIndex !== b.totalBatches) || submissionResult?.httpStatus === 404) {
+          errorStage = 'sending_request';
         }
 
         const errorIndex = stageOrder.indexOf(errorStage);
@@ -408,216 +255,63 @@ export function UtosDatasetGenerationPage({
         return 'pending';
       }
 
-      // If accepted without output (warning):
-      // Evidence shows stages 1 to 5 completed and validated, but stage 6 (completed) was not fulfilled!
       if (submissionResult?.status === 'warning') {
         if (stageId === 'completed') return 'pending';
         return 'completed';
       }
 
-      const currentIndex = stageOrder.indexOf(currentStage);
+      const activeStage: UtosWorkflowStage =
+        phase === 'completed' ? 'completed'
+          : phase === 'fetching_results' ? 'fetching_results'
+            : phase === 'workflow_processing' || phase === 'poll_timeout' ? 'workflow_running'
+              : phase === 'sending_batches' || isPreparing ? 'sending_request'
+                : currentStage;
+
+      const currentIndex = stageOrder.indexOf(activeStage);
       const thisIndex = stageOrder.indexOf(stageId);
 
       if (thisIndex < currentIndex) return 'completed';
       if (thisIndex === currentIndex) {
-        if (stageId === 'completed') {
-          return submissionResult?.status === 'success' ? 'completed' : 'in_progress';
-        }
-        return isSubmitting ? 'in_progress' : 'completed';
+        if (stageId === 'completed') return 'completed';
+        return isSubmitting || isPollTimedOut ? 'in_progress' : 'completed';
       }
       return 'pending';
     },
-    [isSubmitting, submissionResult, currentStage]
+    [isSubmitting, isPollTimedOut, isPreparing, submissionResult, runSnapshot, finalBatch?.status, batches, currentStage]
   );
 
   // ─── Submission Handler ───
+
   const canSubmit = useMemo(() => {
     return (
       Boolean(schemaValidation?.isValid) &&
       (extractedDatasets.length > 0 || selectedZips.length > 0) &&
       !isExtracting &&
-      !isSubmitting
+      !isSubmitting &&
+      (!runSnapshot || runSnapshot.phase === 'cancelled')
     );
-  }, [schemaValidation, extractedDatasets, selectedZips, isExtracting, isSubmitting]);
+  }, [schemaValidation, extractedDatasets, selectedZips, isExtracting, isSubmitting, runSnapshot]);
 
-  const executeBatchProcessing = useCallback(
-    async (batchesToRun: UtosBatch[], allBatches: UtosBatch[]) => {
-      if (!schemaValidation || !schemaValidation.isValid) return;
+  const handleSubmit = useCallback(() => {
+    void startUtosRun(activeWebhookUrl);
+  }, [activeWebhookUrl]);
 
-      setIsSubmitting(true);
-      setCurrentStage('sending_request');
-
-      const controller = new AbortController();
-      submissionAbortRef.current = controller;
-
-      let currentBatches = [...allBatches];
-
-      // Build reference data lookup for foreign key validation across tables
-      const referenceLookup = new Map<string, Set<unknown>>();
-      currentBatches.forEach((b) => {
-        if (b.records.length > 0) {
-          const sample = b.records[0];
-          Object.keys(sample).forEach((k) => {
-            if (/id$/i.test(k)) {
-              if (!referenceLookup.has(k.toLowerCase())) {
-                referenceLookup.set(k.toLowerCase(), new Set());
-              }
-              const set = referenceLookup.get(k.toLowerCase())!;
-              b.records.forEach((r) => {
-                if (r[k] !== undefined && r[k] !== null) set.add(r[k]);
-              });
-            }
-          });
-        }
-      });
-
-      for (let i = 0; i < batchesToRun.length; i++) {
-        if (controller.signal.aborted) break;
-
-        const batch = batchesToRun[i];
-        const overallIndex = currentBatches.findIndex((b) => b.id === batch.id);
-        setActiveBatchIndex(overallIndex >= 0 ? overallIndex : i);
-
-        // Update batch status to processing
-        currentBatches = currentBatches.map((b) =>
-          b.id === batch.id ? { ...b, status: 'processing' as const } : b
-        );
-        setBatches([...currentBatches]);
-        setCurrentStage('workflow_running');
-
-        try {
-          // Send batch to webhook
-          const batchPayload = buildBatchUtosPayload(schemaValidation, batch);
-          const webhookResult = await submitUtosPayload(batchPayload, activeWebhookUrl, controller.signal);
-
-          // Perform transformation, logical null handling, and referential validation
-          const { records, unresolvedCount, inferredCount, issues } = transformAndValidateBatch(
-            batch,
-            schemaValidation.rawSchema,
-            referenceLookup
-          );
-
-          // Update batch with results
-          currentBatches = currentBatches.map((b) => {
-            if (b.id === batch.id) {
-              return {
-                ...b,
-                status:
-                  webhookResult.status === 'success' || webhookResult.status === 'warning'
-                    ? ('completed' as const)
-                    : ('failed' as const),
-                httpStatus: webhookResult.httpStatus,
-                errorMessage: webhookResult.status === 'error' ? webhookResult.errorMessage : undefined,
-                records,
-                unresolvedCount,
-                inferredCount,
-                validationIssues: issues,
-                processedAt: new Date().toISOString(),
-              };
-            }
-            return b;
-          });
-
-          // Consolidate current progress immediately and display batch by batch
-          const partialConsolidated = consolidateBatches(currentBatches, schemaValidation.rawSchema);
-          setConsolidatedResult(partialConsolidated);
-          persistUtosJob(partialConsolidated);
-          setBatches([...currentBatches]);
-
-          // Set default preview table if not set
-          const tableNames = Object.keys(partialConsolidated.tablesData);
-          if (tableNames.length > 0 && !selectedPreviewTable) {
-            setSelectedPreviewTable(tableNames[0]);
-          }
-
-          setSubmissionResult(webhookResult);
-        } catch (batchErr) {
-          currentBatches = currentBatches.map((b) =>
-            b.id === batch.id
-              ? {
-                  ...b,
-                  status: 'failed' as const,
-                  errorMessage: batchErr instanceof Error ? batchErr.message : 'Batch processing error',
-                  processedAt: new Date().toISOString(),
-                }
-              : b
-          );
-          setBatches([...currentBatches]);
-        }
-      }
-
-      // Final consolidation
-      const finalConsolidated = consolidateBatches(currentBatches, schemaValidation.rawSchema);
-      setConsolidatedResult(finalConsolidated);
-      persistUtosJob(finalConsolidated);
-
-      const hasFailures = currentBatches.some((b) => b.status === 'failed');
-      if (hasFailures) {
-        setCurrentStage('failed');
-      } else {
-        setCurrentStage('completed');
-      }
-
-      setIsSubmitting(false);
-      setActiveBatchIndex(-1);
-    },
-    [schemaValidation, activeWebhookUrl, selectedPreviewTable]
-  );
-
-  const handleSubmit = useCallback(async () => {
-    if (isSubmitting) return;
-    if (!schemaValidation || !schemaValidation.isValid) return;
-
-    setSubmissionElapsedSeconds(0);
-    setIsSubmitting(true);
-    setSubmissionResult(null);
-    setCurrentStage('preparing_input');
-
+  const handleCancelRun = useCallback(() => {
+    if (cancellingRef.current || !isRunActive) return;
+    cancellingRef.current = true;
     try {
-      let datasetsToSubmit = extractedDatasets;
-
-      if (datasetsToSubmit.length === 0 && selectedZips.length > 0) {
-        const freshlyExtracted = await extractZipFiles(selectedZips);
-        if (freshlyExtracted && freshlyExtracted.length > 0) {
-          datasetsToSubmit = freshlyExtracted;
-        } else {
-          throw new Error('No valid dataset files could be extracted from the uploaded ZIP archives.');
-        }
+      if (!window.confirm('Stop this run? Batches already sent will stay in storage')) {
+        return;
       }
-
-      if (datasetsToSubmit.length === 0) {
-        throw new Error('Please upload at least one valid ZIP archive containing source datasets.');
-      }
-
-      // Plan batches (~50k records preserving parent-child integrity)
-      const plannedBatches = planBatches(datasetsToSubmit, schemaValidation.rawSchema, 50000);
-      setBatches(plannedBatches);
-
-      await executeBatchProcessing(plannedBatches, plannedBatches);
-    } catch (err) {
-      setCurrentStage('failed');
-      setSubmissionResult({
-        status: 'error',
-        executionOutcome: 'error',
-        errorMessage: err instanceof Error ? err.message : 'Unexpected submission failure',
-        receivedAt: new Date().toISOString(),
-      });
-      setIsSubmitting(false);
+      cancelUtosRun();
+    } finally {
+      cancellingRef.current = false;
     }
-  }, [isSubmitting, schemaValidation, extractedDatasets, selectedZips, extractZipFiles, executeBatchProcessing]);
+  }, [isRunActive]);
 
-  const handleRetryFailed = useCallback(async () => {
-    if (isSubmitting) return;
-    const failedBatches = batches.filter((b) => b.status === 'failed');
-    if (failedBatches.length === 0) {
-      handleSubmit();
-      return;
-    }
-
-    setIsRetryingFailed(true);
-    await executeBatchProcessing(failedBatches, batches);
-    setIsRetryingFailed(false);
-  }, [isSubmitting, batches, handleSubmit, executeBatchProcessing]);
+  const handleRetryFailed = useCallback(() => {
+    void retryFailedUtosBatches();
+  }, []);
 
   const handleDownloadResultJson = (data: unknown, filename = 'structured_dataset.json') => {
     try {
@@ -636,98 +330,55 @@ export function UtosDatasetGenerationPage({
     }
   };
 
-  return (
-    <div className="visualisation-page" id="utos-dataset-generation-page">
-      {/* ─── Header & Webhook Controls ─── */}
-      <header className="visualisation-header-bar">
-        <div className="visualisation-header-bar__left">
-          <div className="page-breadcrumb">U-to-S Dataset Generation Agent / Dataset Generation</div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <h1 className="visualisation-title">
-              <IconSparkles size={20} className="visualisation-title-icon" />
-              Unstructured-to-Structured Dataset Generation
-            </h1>
-            <span
-              style={{
-                fontSize: 11,
-                padding: '2px 8px',
-                borderRadius: 12,
-                backgroundColor: webhookMode === 'test' ? '#fef3c7' : '#dcfce7',
-                color: webhookMode === 'test' ? '#92400e' : '#166534',
-                fontWeight: 700,
-              }}
-            >
-              {webhookMode === 'test' ? 'TEST WORKFLOW' : 'PRODUCTION WORKFLOW'}
-            </span>
-          </div>
-          <p className="visualisation-subtitle" style={{ marginTop: 4 }}>
-            Provide the consolidated schema JSON and original dataset ZIPs to transform multi-source files into
-            structured datasets through the U-to-S workflow.
-          </p>
-        </div>
+  const downloadRawWorkflowResponse = () => {
+    if (rawWorkflowResponse === null) return;
+    const blob = new Blob([rawWorkflowResponse], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'workflow-response.json';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  };
 
-        {/* Webhook Environment Toggle */}
-        <div className="visualisation-header-bar__actions">
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              background: 'var(--color-bg-secondary)',
-              borderRadius: 6,
-              padding: 2,
-              border: '1px solid var(--color-border)',
-            }}
-          >
+  const completedBatchCount = batches.filter((batch) =>
+    batch.status === 'completed' || batch.status === 'completed_unrecognized'
+  ).length;
+  const retryableFailedBatchCount = batches.filter((batch) => batch.status === 'failed' && batch.batchIndex !== batch.totalBatches).length;
+  const isSubmissionSlow =
+    runSnapshot?.phase === 'sending_batches' &&
+    submissionElapsedSeconds * APP_CONFIG.submissionTimerTickMs >= APP_CONFIG.submissionWarningAfterMs;
+
+  return (
+    <PageContainer id="utos-dataset-generation-page">
+      <PageHeader
+        icon={<IconSparkles size={20} />}
+        title="Dataset Generation"
+        subtitle="Provide the consolidated schema JSON and original dataset ZIP, CSV, JSON or Excel files to transform multi-source files into structured datasets through the U-to-S workflow."
+        actions={
+          <div className="webhook-mode-toggle">
             <button
               type="button"
-              className={`btn btn--sm ${webhookMode === 'test' ? 'btn--primary' : 'btn--secondary'}`}
-              style={{ padding: '3px 9px', fontSize: 11, border: 'none' }}
+              className={`webhook-mode-btn ${webhookMode === 'test' ? 'webhook-mode-btn--active' : ''}`}
               onClick={() => setWebhookMode('test')}
             >
               Test Webhook
             </button>
             <button
               type="button"
-              className={`btn btn--sm ${webhookMode === 'production' ? 'btn--primary' : 'btn--secondary'}`}
-              style={{ padding: '3px 9px', fontSize: 11, border: 'none' }}
+              className={`webhook-mode-btn ${webhookMode === 'production' ? 'webhook-mode-btn--active' : ''}`}
               onClick={() => setWebhookMode('production')}
             >
               Production
             </button>
           </div>
-        </div>
-      </header>
+        }
+      />
 
       {/* Main Content Workspace */}
-      <div className="visualisation-content-wrapper" style={{ paddingBottom: 40 }}>
-        {/* Active Webhook Notification */}
-        <div
-          style={{
-            marginBottom: 20,
-            padding: '8px 14px',
-            backgroundColor: '#f8fafc',
-            border: '1px solid var(--color-border)',
-            borderRadius: 6,
-            fontSize: 12,
-            color: 'var(--color-text-secondary)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            gap: 6,
-          }}
-        >
-          <div>
-            <strong>Active Target Webhook:</strong>{' '}
-            <code style={{ fontSize: 11, background: '#e2e8f0', padding: '1px 5px', borderRadius: 4 }}>
-              {activeWebhookUrl}
-            </code>
-          </div>
-          <span style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>
-            Configured via .env ({webhookMode === 'test' ? 'VITE_UTOS_WORKFLOW_WEBHOOK_TEST_URL' : 'VITE_UTOS_WORKFLOW_WEBHOOK_URL'})
-          </span>
-        </div>
-
+      <div>
         {/* ─── Two-Column Upload Workspace ─── */}
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: 20, marginBottom: 24 }}>
           {/* Card A: Consolidated Schema JSON */}
@@ -866,12 +517,12 @@ export function UtosDatasetGenerationPage({
             )}
           </div>
 
-          {/* Card B: Original Source Dataset ZIP Files */}
+          {/* Card B: Original Source Dataset Files */}
           <div className="diagram-container-card" style={{ padding: 20 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 14 }}>
                 <IconTable size={18} style={{ color: 'var(--color-primary)' }} />
-                <span>B. Original Source Dataset ZIP Files</span>
+                <span>B. Original Source Dataset ZIP, CSV, JSON or Excel files</span>
               </div>
               <span
                 style={{
@@ -883,12 +534,12 @@ export function UtosDatasetGenerationPage({
                   fontWeight: 600,
                 }}
               >
-                {selectedZips.length} ZIP{selectedZips.length !== 1 ? 's' : ''} Selected
+                {selectedZips.length} File{selectedZips.length !== 1 ? 's' : ''} Selected
               </span>
             </div>
 
             <p style={{ fontSize: 12, color: 'var(--color-text-secondary)', marginBottom: 16 }}>
-              Upload one or more original dataset ZIP archives collected via the Data Collection Agent.
+              Upload one or more original dataset ZIP, CSV, JSON or Excel files collected via the Data Collection Agent.
             </p>
 
             <div
@@ -905,7 +556,7 @@ export function UtosDatasetGenerationPage({
               <input
                 ref={zipInputRef}
                 type="file"
-                accept=".zip,application/zip"
+                accept={DATASET_FILE_ACCEPT}
                 multiple
                 style={{ display: 'none' }}
                 onChange={(e) => {
@@ -916,17 +567,17 @@ export function UtosDatasetGenerationPage({
               />
               <IconUpload className="dropzone__icon" size={28} />
               <div className="dropzone__text">
-                <strong>Click to select</strong> or drag and drop ZIP archives
+                <strong>Click to select</strong> or drag and drop ZIP, CSV, JSON or Excel files
               </div>
-              <div className="dropzone__hint">Supports multiple archives (*.zip) containing CSV, TSV, JSON, SQL, or TXT</div>
+              <div className="dropzone__hint">Supports multiple ZIP, CSV, TSV, TXT, JSON, JSONL, NDJSON, XLSX or XLS files</div>
             </div>
 
-            {/* List of selected ZIPs */}
+            {/* List of selected source files */}
             {selectedZips.length > 0 && (
               <div style={{ marginBottom: 14 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
                   <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--color-text-secondary)' }}>
-                    Selected Archives ({selectedZips.length})
+                    Selected Files ({selectedZips.length})
                   </span>
                   <button
                     type="button"
@@ -977,7 +628,7 @@ export function UtosDatasetGenerationPage({
                         type="button"
                         className="modal__close"
                         style={{ padding: 2 }}
-                        onClick={() => handleRemoveZip(zip.id, zip.name)}
+                        onClick={() => handleRemoveZip(zip.id)}
                         title="Remove archive"
                       >
                         <IconX size={14} />
@@ -1054,13 +705,13 @@ export function UtosDatasetGenerationPage({
             }}
           >
             <div style={{ background: '#f8fafc', padding: '10px 14px', borderRadius: 8, border: '1px solid var(--color-border)' }}>
-              <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>ZIP Archives</div>
+              <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>Uploaded Files</div>
               <div style={{ fontSize: 18, fontWeight: 700, color: 'var(--color-text-primary)' }}>
                 {preparationReport.totalZipFiles}
               </div>
             </div>
             <div style={{ background: '#f8fafc', padding: '10px 14px', borderRadius: 8, border: '1px solid var(--color-border)' }}>
-              <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>Archives Extracted</div>
+              <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>Sources Processed</div>
               <div style={{ fontSize: 18, fontWeight: 700, color: 'var(--color-text-primary)' }}>
                 {preparationReport.extractedArchives}
               </div>
@@ -1088,7 +739,7 @@ export function UtosDatasetGenerationPage({
           {/* Prepared Datasets Table */}
           {extractedDatasets.length === 0 ? (
             <div style={{ textAlign: 'center', padding: '32px 16px', color: 'var(--color-text-tertiary)', fontSize: 13 }}>
-              Select ZIP archives above and click &ldquo;Extract &amp; Prepare Datasets&rdquo; to process source data.
+              Select ZIP, CSV, JSON or Excel files above and click &ldquo;Extract &amp; Prepare Datasets&rdquo; to process source data.
             </div>
           ) : (
             <div style={{ overflowX: 'auto' }}>
@@ -1144,14 +795,14 @@ export function UtosDatasetGenerationPage({
                                   ds.schemaMappingHint.confidence === 'high'
                                     ? '#dcfce7'
                                     : ds.schemaMappingHint.confidence === 'medium'
-                                    ? '#fef3c7'
-                                    : '#f1f5f9',
+                                      ? '#fef3c7'
+                                      : '#f1f5f9',
                                 color:
                                   ds.schemaMappingHint.confidence === 'high'
                                     ? '#166534'
                                     : ds.schemaMappingHint.confidence === 'medium'
-                                    ? '#92400e'
-                                    : '#475569',
+                                      ? '#92400e'
+                                      : '#475569',
                                 fontWeight: 700,
                               }}
                             >
@@ -1232,30 +883,49 @@ export function UtosDatasetGenerationPage({
               </p>
             </div>
 
-            <button
-              type="button"
-              className="btn btn--primary"
-              onClick={handleSubmit}
-              disabled={!canSubmit || isSubmitting}
-              id="btn-generate-structured-dataset"
-              style={{ padding: '10px 24px', fontSize: 14, fontWeight: 700 }}
-            >
-              {isSubmitting ? (
-                <>
-                  <IconRefresh size={16} className="spinning" />
-                  Generating Structured Dataset...
-                </>
-              ) : (
-                <>
-                  <IconSparkles size={16} />
-                  Generate Structured Dataset
-                </>
-              )}
-            </button>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn btn--primary"
+                onClick={handleSubmit}
+                disabled={!canSubmit || isSubmitting}
+                id="btn-generate-structured-dataset"
+                style={{ padding: '10px 24px', fontSize: 14, fontWeight: 700 }}
+              >
+                {isSubmitting ? (
+                  <>
+                    <IconRefresh size={16} className="spinning" />
+                    Generating Structured Dataset...
+                  </>
+                ) : (
+                  <>
+                    <IconSparkles size={16} />
+                    Generate Structured Dataset
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                className="btn btn--secondary"
+                onClick={handleCancelRun}
+                disabled={!isRunActive}
+                id="btn-cancel-utos-run"
+              >
+                Cancel run
+              </button>
+              <button
+                type="button"
+                className="btn btn--secondary"
+                onClick={handleStartNewRun}
+                id="btn-start-new-run"
+              >
+                Start new run
+              </button>
+            </div>
           </div>
 
           {/* ─── Workflow Execution Stages Stepper ─── */}
-          {(isSubmitting || submissionResult) && (
+          {(isSubmitting || isPollTimedOut || submissionResult || Boolean(runSnapshot)) && (
             <div
               style={{
                 marginTop: 6,
@@ -1296,17 +966,17 @@ export function UtosDatasetGenerationPage({
                         border: isCurrent
                           ? '1px solid var(--color-primary)'
                           : state === 'completed'
-                          ? '1px solid #bbf7d0'
-                          : state === 'failed'
-                          ? '1px solid #fecaca'
-                          : '1px solid var(--color-border-light)',
+                            ? '1px solid #bbf7d0'
+                            : state === 'failed'
+                              ? '1px solid #fecaca'
+                              : '1px solid var(--color-border-light)',
                         backgroundColor: isCurrent
                           ? '#eff6ff'
                           : state === 'completed'
-                          ? '#f0fdf4'
-                          : state === 'failed'
-                          ? '#fef2f2'
-                          : '#f8fafc',
+                            ? '#f0fdf4'
+                            : state === 'failed'
+                              ? '#fef2f2'
+                              : '#f8fafc',
                         display: 'flex',
                         flexDirection: 'column',
                         gap: 4,
@@ -1320,10 +990,10 @@ export function UtosDatasetGenerationPage({
                             color: isCurrent
                               ? 'var(--color-primary)'
                               : state === 'completed'
-                              ? '#166534'
-                              : state === 'failed'
-                              ? '#dc2626'
-                              : 'var(--color-text-tertiary)',
+                                ? '#166534'
+                                : state === 'failed'
+                                  ? '#dc2626'
+                                  : 'var(--color-text-tertiary)',
                           }}
                         >
                           STAGE {idx + 1}
@@ -1363,11 +1033,11 @@ export function UtosDatasetGenerationPage({
               style={{
                 marginTop: 6,
                 padding: '14px 18px',
-                backgroundColor: submissionElapsedSeconds >= 180 ? '#fffbeb' : '#eff6ff',
-                border: `1px solid ${submissionElapsedSeconds >= 180 ? '#fde68a' : '#bfdbfe'}`,
+                backgroundColor: isSubmissionSlow ? '#fffbeb' : '#eff6ff',
+                border: `1px solid ${isSubmissionSlow ? '#fde68a' : '#bfdbfe'}`,
                 borderRadius: 8,
                 fontSize: 13,
-                color: submissionElapsedSeconds >= 180 ? '#92400e' : '#1e40af',
+                color: isSubmissionSlow ? '#92400e' : '#1e40af',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'space-between',
@@ -1379,20 +1049,28 @@ export function UtosDatasetGenerationPage({
                 <IconRefresh size={18} className="spinning" />
                 <div>
                   <div style={{ fontWeight: 600 }}>
-                    {submissionElapsedSeconds >= 180
-                      ? 'Execution may have stalled'
-                      : 'Executing U-to-S Workflow on SNS Workbench…'}
+                    {runSnapshot?.phase === 'workflow_processing'
+                      ? 'Waiting for workflow — results will appear automatically…'
+                      : runSnapshot?.phase === 'fetching_results'
+                        ? 'Fetching tables…'
+                        : isSubmissionSlow
+                          ? 'Sending batches (taking longer than expected)'
+                          : 'Sending batches to SNS Workbench…'}
                   </div>
                   <div
                     style={{
                       fontSize: 12,
-                      color: submissionElapsedSeconds >= 180 ? '#b45309' : '#3b82f6',
+                      color: isSubmissionSlow ? '#b45309' : '#3b82f6',
                       marginTop: 2,
                     }}
                   >
-                    {submissionElapsedSeconds >= 180
-                      ? 'Execution may have stalled. The workflow duration has exceeded 3 minutes without a final response. You can cancel and retry, check status, or continue waiting.'
-                      : 'Delivering full schema JSON and source datasets. Execution typically completes in 1–3 minutes.'}
+                    {runSnapshot?.phase === 'workflow_processing'
+                      ? 'All batches have been dispatched. Waiting for workflow response or Supabase Storage fallback after 90s.'
+                      : runSnapshot?.phase === 'fetching_results'
+                        ? (runSnapshot.stageMessage || 'Downloading generated table files…')
+                        : isSubmissionSlow
+                          ? `The request has been running for longer than ${Math.round(APP_CONFIG.submissionWarningAfterMs / 1000)} seconds. You can cancel remaining batches or continue waiting.`
+                          : `Waiting for batch responses. Request timeout: ${Math.round(APP_CONFIG.batchRequestTimeoutMs / 1000)} seconds per batch.`}
                   </div>
                 </div>
               </div>
@@ -1402,7 +1080,7 @@ export function UtosDatasetGenerationPage({
                     fontSize: 13,
                     fontFamily: 'monospace',
                     fontWeight: 700,
-                    background: submissionElapsedSeconds >= 180 ? '#fef3c7' : '#dbeafe',
+                    background: isSubmissionSlow ? '#fef3c7' : '#dbeafe',
                     padding: '3px 9px',
                     borderRadius: 4,
                   }}
@@ -1413,28 +1091,65 @@ export function UtosDatasetGenerationPage({
                   :
                   {(submissionElapsedSeconds % 60).toString().padStart(2, '0')}
                 </span>
+                {runSnapshot?.phase === 'workflow_processing' && (
+                  <button
+                    type="button"
+                    className="btn btn--secondary btn--sm"
+                    disabled={isCheckingResult}
+                    onClick={() => void checkUtosSupabaseResult()}
+                    style={{ fontSize: 12, padding: '3px 10px' }}
+                  >
+                    <IconRefresh size={12} className={isCheckingResult ? 'spinning' : ''} />
+                    {isCheckingResult ? 'Checking…' : 'Check again'}
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn btn--secondary btn--sm"
-                  onClick={() => submissionAbortRef.current?.abort()}
+                  onClick={handleCancelRun}
+                  disabled={!isRunActive}
                   style={{ fontSize: 12, padding: '3px 10px' }}
                 >
-                  Cancel Run
+                  Cancel run
                 </button>
-                {submissionElapsedSeconds >= 180 && (
-                  <button
-                    type="button"
-                    className="btn btn--primary btn--sm"
-                    onClick={() => {
-                      submissionAbortRef.current?.abort();
-                      setTimeout(() => handleSubmit(), 200);
-                    }}
-                    style={{ fontSize: 12, padding: '3px 10px' }}
-                  >
-                    Cancel &amp; Retry
-                  </button>
-                )}
               </div>
+            </div>
+          )}
+
+          {isPollTimedOut && (
+            <div
+              role="status"
+              style={{
+                marginTop: 6,
+                padding: '14px 18px',
+                backgroundColor: '#fffbeb',
+                border: '1px solid #fde68a',
+                borderRadius: 8,
+                fontSize: 13,
+                color: '#92400e',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                flexWrap: 'wrap',
+              }}
+            >
+              <div>
+                <div style={{ fontWeight: 700 }}>Workflow still processing</div>
+                <div style={{ fontSize: 12, marginTop: 2 }}>
+                  {runSnapshot?.stageMessage || 'Result files are not ready yet after 10 minutes. Click "Check again" to check Supabase Storage (no batch will be resent).'}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn--primary btn--sm"
+                disabled={isCheckingResult}
+                onClick={() => void checkUtosSupabaseResult()}
+                id="btn-check-utos-result"
+              >
+                <IconRefresh size={14} className={isCheckingResult ? 'spinning' : ''} />
+                {isCheckingResult ? 'Checking…' : 'Check again'}
+              </button>
             </div>
           )}
 
@@ -1460,6 +1175,30 @@ export function UtosDatasetGenerationPage({
             </div>
           )}
 
+          {/* ─── Case 0: Cancelled by user ─── */}
+          {runSnapshot?.phase === 'cancelled' && !submissionResult && (
+            <div
+              role="status"
+              style={{
+                marginTop: 10,
+                padding: 16,
+                borderRadius: 8,
+                backgroundColor: '#fffbeb',
+                border: '1px solid #fde68a',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
+                <IconWarning size={18} style={{ color: '#d97706' }} />
+                <span style={{ fontWeight: 700, fontSize: 14, color: '#92400e' }}>
+                  Run cancelled
+                </span>
+              </div>
+              <div style={{ fontSize: 13, color: '#78350f', lineHeight: 1.5 }}>
+                Batches already sent remain in storage. No further batches or result checks will run for this run.
+              </div>
+            </div>
+          )}
+
           {/* ─── Case 1: Warning — Workflow Accepted Without Final Output ─── */}
           {submissionResult && submissionResult.status === 'warning' && (
             <div
@@ -1475,7 +1214,7 @@ export function UtosDatasetGenerationPage({
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   <IconWarning size={18} style={{ color: '#d97706' }} />
                   <span style={{ fontWeight: 700, fontSize: 14, color: '#92400e' }}>
-                    Workflow Accepted, but Final Result Has Not Been Received
+                    HTTP response received; result structure was not recognized
                   </span>
                 </div>
                 {submissionResult.executionId && (
@@ -1486,21 +1225,10 @@ export function UtosDatasetGenerationPage({
               </div>
 
               <div style={{ fontSize: 13, color: '#78350f', lineHeight: 1.5, marginBottom: 12 }}>
-                SNS Workbench confirmed receipt of the schema and dataset payload (HTTP 200), but the workflow returned no structured dataset records or file artifacts in the response body. If this workflow is configured to execute asynchronously, the generation may still be running in the background.
+                The final batch received an HTTP response. It will not be resent automatically; inspect or download the raw response below.
               </div>
 
               <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
-                <button
-                  type="button"
-                  className="btn btn--primary btn--sm"
-                  onClick={handleRetryFailed}
-                  disabled={isSubmitting || isRetryingFailed}
-                  id="btn-retry-execution-warning"
-                  style={{ cursor: 'pointer' }}
-                >
-                  <IconRefresh size={13} className={isRetryingFailed ? 'spinning' : ''} />
-                  {isRetryingFailed ? 'Retrying Failed Batches...' : 'Retry Execution'}
-                </button>
                 {Boolean(submissionResult.responseBody) && (
                   <button
                     type="button"
@@ -1556,18 +1284,20 @@ export function UtosDatasetGenerationPage({
                 {submissionResult.errorMessage || 'An error occurred during workflow execution.'}
               </div>
 
+              {(submissionResult.rawResponseBody || submissionResult.responseBody) ? (
+                <details style={{ marginBottom: 10 }}>
+                  <summary style={{ cursor: 'pointer', fontSize: 12, fontWeight: 600, color: '#991b1b' }}>
+                    Response body
+                  </summary>
+                  <pre style={{ marginTop: 8, maxHeight: 220, overflow: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', background: '#fff', padding: 10, borderRadius: 6, border: '1px solid #fecaca', fontSize: 11 }}>
+                    {typeof submissionResult.rawResponseBody === 'string' && submissionResult.rawResponseBody
+                      ? submissionResult.rawResponseBody
+                      : JSON.stringify(submissionResult.responseBody, null, 2)}
+                  </pre>
+                </details>
+              ) : null}
+
               <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
-                <button
-                  type="button"
-                  className="btn btn--primary btn--sm"
-                  onClick={handleRetryFailed}
-                  disabled={isSubmitting || isRetryingFailed}
-                  id="btn-retry-execution-error"
-                  style={{ cursor: 'pointer' }}
-                >
-                  <IconRefresh size={13} className={isRetryingFailed ? 'spinning' : ''} />
-                  {isRetryingFailed ? 'Retrying Failed Batches...' : 'Retry Execution'}
-                </button>
                 {Boolean(submissionResult.responseBody) && (
                   <button
                     type="button"
@@ -1610,6 +1340,12 @@ export function UtosDatasetGenerationPage({
               <div style={{ fontSize: 13, color: '#15803d', marginBottom: 12 }}>
                 Structured dataset generated successfully according to the consolidated schema.
               </div>
+
+              {hasWorkflowResult && onNavigateToCorrectedData && (
+                <button type="button" className="btn btn--primary btn--sm" onClick={onNavigateToCorrectedData}>
+                  <IconTable size={14} /> Result ready
+                </button>
+              )}
 
               {/* Result downloads */}
               {Boolean(submissionResult.resultDownloads && submissionResult.resultDownloads.length > 0) && (
@@ -1659,6 +1395,16 @@ export function UtosDatasetGenerationPage({
           )}
         </div>
 
+        {showUnrecognizedResponse && rawWorkflowResponse !== null && (
+          <details open style={{ marginTop: 12, padding: 12, border: '1px solid var(--color-border)', borderRadius: 6 }}>
+            <summary style={{ cursor: 'pointer', fontWeight: 700 }}>Raw final response (unrecognized)</summary>
+            <button type="button" className="btn btn--secondary btn--sm" onClick={downloadRawWorkflowResponse} style={{ margin: '10px 0' }}>
+              <IconDownload size={14} /> Download raw response
+            </button>
+            <pre style={{ maxHeight: 420, overflow: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{rawWorkflowResponse}</pre>
+          </details>
+        )}
+
         {/* ─── Section E: Batch Processing Status & Recovery ─── */}
         {batches.length > 0 && (
           <div
@@ -1675,14 +1421,14 @@ export function UtosDatasetGenerationPage({
               <div>
                 <h2 style={{ fontSize: 16, fontWeight: 700, margin: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
                   <IconTable size={18} style={{ color: 'var(--color-primary)' }} />
-                  Intelligent Batch Processing Status ({batches.filter((b) => b.status === 'completed').length}/{batches.length} Batches Completed)
+                  Intelligent Batch Processing Status ({completedBatchCount}/{batches.length} Completed)
                 </h2>
                 <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--color-text-secondary)' }}>
-                  Batches processed in chunks of ~50,000 records preserving referential integrity and parent-child dependencies.
+                  Batches processed in chunks of up to {APP_CONFIG.batchSize.toLocaleString()} records while preserving parent-child dependencies.
                 </p>
               </div>
 
-              {batches.some((b) => b.status === 'failed') && (
+              {retryableFailedBatchCount > 0 && (
                 <button
                   type="button"
                   className="btn btn--primary btn--sm"
@@ -1692,7 +1438,7 @@ export function UtosDatasetGenerationPage({
                   style={{ cursor: 'pointer' }}
                 >
                   <IconRefresh size={14} className={isRetryingFailed ? 'spinning' : ''} />
-                  {isRetryingFailed ? 'Retrying Failed Batches...' : `Retry Failed Batches (${batches.filter((b) => b.status === 'failed').length})`}
+                  {isRetryingFailed ? 'Retrying Failed Batches...' : `Retry Failed Batches (${retryableFailedBatchCount})`}
                 </button>
               )}
             </div>
@@ -1702,12 +1448,14 @@ export function UtosDatasetGenerationPage({
               <div
                 style={{
                   height: '100%',
-                  width: `${(batches.filter((b) => b.status === 'completed').length / batches.length) * 100}%`,
+                  width: `${(completedBatchCount / batches.length) * 100}%`,
                   backgroundColor: batches.some((b) => b.status === 'failed') ? '#f59e0b' : '#16a34a',
                   transition: 'width 0.3s ease',
                 }}
               />
             </div>
+
+            {retryNotice && <div role="status" style={{ color: 'var(--color-text-secondary)', fontSize: 12 }}>{retryNotice}</div>}
 
             {/* Batch List Table */}
             <div style={{ overflowX: 'auto', border: '1px solid var(--color-border)', borderRadius: 6 }}>
@@ -1725,16 +1473,19 @@ export function UtosDatasetGenerationPage({
                   </tr>
                 </thead>
                 <tbody>
-                  {batches.map((b, idx) => (
+                  {orderedBatches.map((b, idx) => (
                     <tr
-                      key={b.id}
+                      key={b.batchId}
                       style={{
                         borderBottom: '1px solid var(--color-border-light)',
                         backgroundColor: activeBatchIndex === idx ? '#f0fdf4' : idx % 2 === 0 ? '#ffffff' : '#fafafa',
                       }}
                     >
                       <td style={{ padding: '8px 12px', fontWeight: 600, fontFamily: 'monospace' }}>{b.id}</td>
-                      <td style={{ padding: '8px 12px' }}>{b.sourceTableName}</td>
+                      <td style={{ padding: '8px 12px' }}>
+                        {b.sourceTableName}
+                        {b.totalRecordsInBatch === 0 && <div style={{ color: 'var(--color-text-tertiary)', fontSize: 11 }}>No records</div>}
+                      </td>
                       <td style={{ padding: '8px 12px', color: 'var(--color-primary)', fontWeight: 600 }}>{b.targetEntityName}</td>
                       <td style={{ padding: '8px 12px', color: 'var(--color-text-secondary)' }}>
                         {b.recordStart.toLocaleString()} &ndash; {b.recordEnd.toLocaleString()}
@@ -1751,6 +1502,10 @@ export function UtosDatasetGenerationPage({
                           <span style={{ fontSize: 11, background: '#dcfce7', color: '#166534', padding: '2px 8px', borderRadius: 10, fontWeight: 700 }}>
                             Completed
                           </span>
+                        ) : b.status === 'completed_unrecognized' ? (
+                          <span style={{ fontSize: 11, background: '#fffbeb', color: '#92400e', padding: '2px 8px', borderRadius: 10, fontWeight: 700 }}>
+                            Completed with unrecognized response
+                          </span>
                         ) : b.status === 'processing' ? (
                           <span style={{ fontSize: 11, background: '#e0f2fe', color: '#0369a1', padding: '2px 8px', borderRadius: 10, fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                             <IconRefresh size={10} className="spinning" />
@@ -1760,10 +1515,21 @@ export function UtosDatasetGenerationPage({
                           <span style={{ fontSize: 11, background: '#fee2e2', color: '#991b1b', padding: '2px 8px', borderRadius: 10, fontWeight: 700 }}>
                             Failed
                           </span>
+                        ) : b.status === 'cancelled' ? (
+                          <span style={{ fontSize: 11, background: '#f1f5f9', color: '#475569', padding: '2px 8px', borderRadius: 10, fontWeight: 700 }}>
+                            Cancelled
+                          </span>
                         ) : (
                           <span style={{ fontSize: 11, background: '#f1f5f9', color: '#64748b', padding: '2px 8px', borderRadius: 10 }}>
                             Pending
                           </span>
+                        )}
+                        {b.errorMessage && <div style={{ marginTop: 4, maxWidth: 420, color: b.status === 'failed' ? '#991b1b' : 'var(--color-text-secondary)', whiteSpace: 'normal' }}>{b.errorMessage}</div>}
+                        {b.status === 'failed' && b.responseBody && (
+                          <details style={{ marginTop: 5 }}>
+                            <summary style={{ cursor: 'pointer' }}>HTTP response body</summary>
+                            <pre style={{ maxWidth: 520, maxHeight: 180, overflow: 'auto', whiteSpace: 'pre-wrap' }}>{b.responseBody}</pre>
+                          </details>
                         )}
                       </td>
                     </tr>
@@ -1771,274 +1537,41 @@ export function UtosDatasetGenerationPage({
                 </tbody>
               </table>
             </div>
-          </div>
-        )}
-
-        {/* ─── Section F: Structured Results & Paginated Table Inspector ─── */}
-        {consolidatedResult && consolidatedResult.totalTargetRecords > 0 && (
-          <div
-            className="diagram-container-card"
-            style={{
-              padding: 24,
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 16,
-              background: '#ffffff',
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
-              <div>
-                <h2 style={{ fontSize: 16, fontWeight: 700, margin: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <IconSparkles size={18} style={{ color: 'var(--color-primary)' }} />
-                  Consolidated Structured Results ({consolidatedResult.totalTargetRecords.toLocaleString()} Total Records)
-                </h2>
-                <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--color-text-secondary)' }}>
-                  Inspect actual transformed schema records with validated logical null handling and referential integrity.
-                </p>
-              </div>
-
-              {/* Downloads Toolbar */}
-              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-                {selectedPreviewTable && (
-                  <button
-                    type="button"
-                    className="btn btn--secondary btn--sm"
-                    onClick={() => {
-                      const records = consolidatedResult.tablesData[selectedPreviewTable] || [];
-                      downloadTableCsv(selectedPreviewTable, records);
-                    }}
-                    id={`btn-download-csv-${selectedPreviewTable}`}
-                    style={{ cursor: 'pointer' }}
-                  >
-                    <IconDownload size={14} />
-                    Download {selectedPreviewTable} (CSV)
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  className="btn btn--primary btn--sm"
-                  onClick={async () => {
-                    setIsDownloadingZip(true);
-                    try {
-                      await downloadConsolidatedZip(consolidatedResult);
-                    } finally {
-                      setIsDownloadingZip(false);
-                    }
-                  }}
-                  disabled={isDownloadingZip || isSubmitting}
-                  id="btn-download-consolidated-zip"
-                  style={{ cursor: 'pointer' }}
-                >
-                  <IconDownload size={14} className={isDownloadingZip ? 'spinning' : ''} />
-                  {isDownloadingZip ? 'Generating ZIP...' : 'Download Consolidated Datasets (ZIP)'}
-                </button>
-
-                {onNavigateToCorrectedData && (
-                  <button
-                    type="button"
-                    className="btn btn--secondary btn--sm"
-                    onClick={onNavigateToCorrectedData}
-                    id="btn-nav-to-corrected-structured-data"
-                    style={{ cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
-                  >
-                    <IconTable size={14} />
-                    <span>View in Corrected Structured Data &rarr;</span>
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {/* Validation & Null Resolution Summary Cards */}
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
-                gap: 12,
-              }}
-            >
-              <div style={{ padding: 12, borderRadius: 6, backgroundColor: '#f8fafc', border: '1px solid var(--color-border)' }}>
-                <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)', fontWeight: 600 }}>TOTAL PROCESSED</div>
-                <div style={{ fontSize: 20, fontWeight: 700, color: 'var(--color-text-primary)', marginTop: 4 }}>
-                  {consolidatedResult.totalTargetRecords.toLocaleString()}
-                </div>
-              </div>
-
-              <div style={{ padding: 12, borderRadius: 6, backgroundColor: '#f0fdf4', border: '1px solid #bbf7d0' }}>
-                <div style={{ fontSize: 11, color: '#166534', fontWeight: 600 }}>DERIVED / INFERRED VALUES</div>
-                <div style={{ fontSize: 20, fontWeight: 700, color: '#16a34a', marginTop: 4 }}>
-                  {consolidatedResult.validationReport.totalInferredValues.toLocaleString()}
-                </div>
-                <div style={{ fontSize: 10, color: '#15803d', marginTop: 2 }}>Logically resolved from schema</div>
-              </div>
-
-              <div style={{ padding: 12, borderRadius: 6, backgroundColor: '#fffbeb', border: '1px solid #fde68a' }}>
-                <div style={{ fontSize: 11, color: '#92400e', fontWeight: 600 }}>UNRESOLVED NULLS</div>
-                <div style={{ fontSize: 20, fontWeight: 700, color: '#d97706', marginTop: 4 }}>
-                  {consolidatedResult.validationReport.totalUnresolvedNulls.toLocaleString()}
-                </div>
-                <div style={{ fontSize: 10, color: '#b45309', marginTop: 2 }}>Retained as null (flagged for review)</div>
-              </div>
-
-              <div style={{ padding: 12, borderRadius: 6, backgroundColor: '#f8fafc', border: '1px solid var(--color-border)' }}>
-                <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)', fontWeight: 600 }}>REFERENTIAL INTEGRITY</div>
-                <div style={{ fontSize: 14, fontWeight: 700, color: consolidatedResult.validationReport.referentialIntegrityViolations === 0 ? '#16a34a' : '#dc2626', marginTop: 8 }}>
-                  {consolidatedResult.validationReport.referentialIntegrityViolations === 0
-                    ? '100% Relationships Valid'
-                    : `${consolidatedResult.validationReport.referentialIntegrityViolations} Unmatched FKs`}
-                </div>
-              </div>
-            </div>
-
-            {/* Target Tables Navigation Tabs */}
-            <div style={{ display: 'flex', gap: 6, overflowX: 'auto', borderBottom: '1px solid var(--color-border)', paddingBottom: 6 }}>
-              {Object.keys(consolidatedResult.tablesData).map((tableName) => {
-                const count = (consolidatedResult.tablesData[tableName] || []).length;
-                const isSelected = selectedPreviewTable === tableName;
+            <div>
+              <button type="button" className="btn btn--secondary btn--sm" onClick={() => setShowRunLog((open) => !open)}>
+                {showRunLog ? 'Hide run log' : `Run log (${batchAttemptLog.length} entries)`}
+              </button>
+              {showRunLog && orderedBatches.map((batch) => {
+                const entries = batchAttemptLog.filter((entry) => entry.batchId === batch.batchId);
                 return (
-                  <button
-                    key={tableName}
-                    type="button"
-                    onClick={() => {
-                      setSelectedPreviewTable(tableName);
-                      setPreviewPage(1);
-                    }}
-                    style={{
-                      padding: '6px 14px',
-                      borderRadius: 6,
-                      border: isSelected ? '1px solid var(--color-primary)' : '1px solid var(--color-border)',
-                      backgroundColor: isSelected ? 'var(--color-primary)' : '#ffffff',
-                      color: isSelected ? '#ffffff' : 'var(--color-text-primary)',
-                      fontWeight: 600,
-                      fontSize: 12,
-                      cursor: 'pointer',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 6,
-                      whiteSpace: 'nowrap',
-                    }}
-                  >
-                    <span>{tableName}</span>
-                    <span
-                      style={{
-                        fontSize: 10,
-                        backgroundColor: isSelected ? 'rgba(255,255,255,0.25)' : '#f1f5f9',
-                        color: isSelected ? '#ffffff' : '#475569',
-                        padding: '1px 6px',
-                        borderRadius: 8,
-                      }}
-                    >
-                      {count.toLocaleString()}
-                    </span>
-                  </button>
+                  <details key={batch.batchId} open style={{ marginTop: 8 }}>
+                    <summary style={{ cursor: 'pointer', fontWeight: 600 }}>{batch.batchId} ({entries.length})</summary>
+                    <div style={{ overflowX: 'auto', marginTop: 8 }}>
+                      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11, textAlign: 'left' }}>
+                        <thead><tr>{['Attempt', 'Start time', 'Duration', 'HTTP status', 'Response bytes', 'Outcome'].map((heading) => <th key={heading} style={{ padding: 6, borderBottom: '1px solid var(--color-border)' }}>{heading}</th>)}</tr></thead>
+                        <tbody>
+                          {entries.map((entry, index) => (
+                            <tr key={`${entry.kind}-${entry.attempt}-${index}`}>
+                              <td style={{ padding: 6 }}>{entry.kind === 'storage' ? `Storage ${entry.attempt}` : entry.attempt}</td>
+                              <td style={{ padding: 6 }}>{entry.startedAt}</td>
+                              <td style={{ padding: 6 }}>{entry.durationMs === undefined ? 'In progress' : `${entry.durationMs.toFixed(0)} ms`}</td>
+                              <td style={{ padding: 6 }}>{entry.statusCode ?? '—'}</td>
+                              <td style={{ padding: 6 }}>{entry.responseBytes?.toLocaleString() ?? '—'}</td>
+                              <td style={{ padding: 6 }}>{entry.outcome}</td>
+                            </tr>
+                          ))}
+                          {entries.length === 0 && <tr><td colSpan={6} style={{ padding: 6 }}>No requests yet.</td></tr>}
+                        </tbody>
+                      </table>
+                    </div>
+                  </details>
                 );
               })}
             </div>
-
-            {/* Selected Table Preview */}
-            {selectedPreviewTable && (
-              <div>
-                {(() => {
-                  const tableRows = consolidatedResult.tablesData[selectedPreviewTable] || [];
-                  const columns = tableRows.length > 0 ? Object.keys(tableRows[0]) : [];
-                  const totalPages = Math.ceil(tableRows.length / previewPageSize) || 1;
-                  const currentPageRows = tableRows.slice(
-                    (previewPage - 1) * previewPageSize,
-                    previewPage * previewPageSize
-                  );
-
-                  return (
-                    <div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, fontSize: 12 }}>
-                        <span style={{ color: 'var(--color-text-secondary)' }}>
-                          Showing records {(previewPage - 1) * previewPageSize + 1} &ndash;{' '}
-                          {Math.min(previewPage * previewPageSize, tableRows.length)} of {tableRows.length.toLocaleString()} in table{' '}
-                          <strong>{selectedPreviewTable}</strong>
-                        </span>
-
-                        {/* Pagination Buttons */}
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                          <button
-                            type="button"
-                            className="btn btn--secondary btn--sm"
-                            onClick={() => setPreviewPage((p) => Math.max(1, p - 1))}
-                            disabled={previewPage <= 1}
-                            style={{ padding: '2px 8px', fontSize: 11 }}
-                          >
-                            &larr; Prev
-                          </button>
-                          <span style={{ fontSize: 11, fontWeight: 600 }}>
-                            Page {previewPage} of {totalPages}
-                          </span>
-                          <button
-                            type="button"
-                            className="btn btn--secondary btn--sm"
-                            onClick={() => setPreviewPage((p) => Math.min(totalPages, p + 1))}
-                            disabled={previewPage >= totalPages}
-                            style={{ padding: '2px 8px', fontSize: 11 }}
-                          >
-                            Next &rarr;
-                          </button>
-                        </div>
-                      </div>
-
-                      <div style={{ overflowX: 'auto', border: '1px solid var(--color-border)', borderRadius: 6 }}>
-                        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12, textAlign: 'left' }}>
-                          <thead>
-                            <tr style={{ backgroundColor: '#f8fafc', borderBottom: '1px solid var(--color-border)' }}>
-                              {columns.map((col) => (
-                                <th key={col} style={{ padding: '8px 12px', fontWeight: 600, whiteSpace: 'nowrap' }}>
-                                  {col}
-                                </th>
-                              ))}
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {currentPageRows.map((row, rowIdx) => (
-                              <tr
-                                key={rowIdx}
-                                style={{
-                                  borderBottom: '1px solid var(--color-border-light)',
-                                  backgroundColor: rowIdx % 2 === 0 ? '#ffffff' : '#fafafa',
-                                }}
-                              >
-                                {columns.map((col) => {
-                                  const val = row[col];
-                                  const isUnresolved = val === null || val === undefined;
-
-                                  return (
-                                    <td key={col} style={{ padding: '8px 12px', whiteSpace: 'nowrap' }}>
-                                      {isUnresolved ? (
-                                        <span
-                                          style={{
-                                            fontSize: 10,
-                                            background: '#fef3c7',
-                                            color: '#92400e',
-                                            padding: '2px 6px',
-                                            borderRadius: 4,
-                                            fontWeight: 600,
-                                          }}
-                                        >
-                                          [Unresolved]
-                                        </span>
-                                      ) : (
-                                        String(val)
-                                      )}
-                                    </td>
-                                  );
-                                })}
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    </div>
-                  );
-                })()}
-              </div>
-            )}
           </div>
         )}
+
+        {/* ─── Section E end ─── */}
       </div>
 
       {/* Raw Response JSON Modal */}
@@ -2080,6 +1613,6 @@ export function UtosDatasetGenerationPage({
           </div>
         </div>
       )}
-    </div>
+    </PageContainer>
   );
 }

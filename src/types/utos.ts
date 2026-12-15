@@ -16,10 +16,11 @@ export interface UtosSchemaValidation {
 
 export interface UtosExtractedDataset {
   id: string;
+  datasetName?: string;
   archiveFilename: string;
   relativePath: string;
   filename: string;
-  format: 'csv' | 'json' | 'sql' | 'tsv' | 'txt' | 'other';
+  format: 'csv' | 'tsv' | 'txt' | 'json' | 'jsonl' | 'ndjson' | 'xlsx' | 'xls' | 'sql' | 'other';
   headers: string[];
   totalRecords: number;
   totalColumns: number;
@@ -65,11 +66,12 @@ export interface UtosPreparedDatasetItem {
   total_records?: number;
   column_count: number;
   total_columns?: number;
-  raw_content: string;
+  raw_content?: string;
   content?: string;
   file_content?: string;
   parsed_data?: Record<string, unknown>[];
   data?: Record<string, unknown>[];
+  rows?: Record<string, unknown>[];
   schema_mapping_hint?: {
     entity_name: string;
     confidence: string;
@@ -78,10 +80,15 @@ export interface UtosPreparedDatasetItem {
 }
 
 export interface UtosSubmissionPayload {
-  schema: Record<string, unknown>;
+  schema?: Record<string, unknown>;
   consolidated_schema?: Record<string, unknown>;
   datasets: UtosPreparedDatasetItem[];
   source_datasets?: UtosPreparedDatasetItem[];
+  run_id?: string;
+  dataset_name?: string;
+  batch_index?: number;
+  total_batches?: number;
+  is_last?: boolean;
   metadata: {
     total_archives: number;
     total_datasets: number;
@@ -111,6 +118,8 @@ export type UtosWorkflowStage =
   | 'sending_request'
   | 'workflow_running'
   | 'processing_datasets'
+  | 'fetching_results'
+  | 'filling_values'
   | 'validating_output'
   | 'completed'
   | 'failed';
@@ -139,10 +148,18 @@ export interface UtosSubmissionResult {
   payloadSizeMb?: number;
   submittedRecordCount?: number;
   returnedRecordCount?: number;
+  responseReceived?: boolean;
+  rawResponseBody?: string;
+  retryable?: boolean;
+  cancelled?: boolean;
+  responseBytes?: number;
+  responseParseMs?: number;
+  responseDurationMs?: number;
 }
 
 export interface UtosBatch {
   id: string;
+  batchId: string;
   batchIndex: number;
   totalBatches: number;
   sourceTableName: string;
@@ -150,9 +167,10 @@ export interface UtosBatch {
   recordStart: number;
   recordEnd: number;
   totalRecordsInBatch: number;
-  status: 'pending' | 'processing' | 'completed' | 'failed';
+  status: 'pending' | 'processing' | 'completed' | 'completed_unrecognized' | 'failed' | 'cancelled';
   errorMessage?: string;
   httpStatus?: number;
+  responseBody?: string;
   records: Record<string, unknown>[];
   unresolvedCount: number;
   inferredCount: number;
@@ -197,6 +215,108 @@ export interface UtosConsolidatedResult {
   batches: UtosBatch[];
   tablesData: Record<string, Record<string, unknown>[]>;
   validationReport: UtosValidationReport;
+}
+
+export interface WorkflowResultPart {
+  source: string;
+  n: number;
+  cols: string[];
+}
+
+export interface WorkflowResultData {
+  run_id?: string;
+  schema: Record<string, unknown>;
+  tables: Record<string, Record<string, unknown>[]>;
+  columns: Record<string, string[]>;
+  parts: Record<string, WorkflowResultPart[]>;
+  row_counts: Record<string, number>;
+  missing: unknown[];
+  warnings: unknown[];
+  workflowMeta?: Record<string, unknown>;
+}
+
+export interface WorkflowResultFile {
+  entity: string;
+  url: string;
+}
+
+export interface WorkflowDoneResponse {
+  status: 'done';
+  run_id?: string;
+  expires_in?: number;
+  files: WorkflowResultFile[];
+}
+
+export interface WorkflowResultEnvelope {
+  result: WorkflowResultData | null;
+  sourceCounts: Record<string, number>;
+  rawResponse?: unknown;
+  fillOutput?: NullFillOutput;
+}
+
+export type FillDomain = 'procurement/finance' | 'medical/health' | 'general';
+
+export type FillMethod = 'rule' | 'LLM' | 'fallback';
+
+export type FillRuleMethod =
+  | 'empty column'
+  | 'structural'
+  | 'sequence'
+  | 'foreign key'
+  | 'derived'
+  | 'lookup'
+  | 'date step'
+  | 'neighbor range'
+  | 'mode'
+  | 'LLM'
+  | 'fallback';
+
+export interface FillCellEntry {
+  table: string;
+  row: number;
+  column: string;
+  originalValue: string;
+  newValue: unknown;
+  methodCategory: FillMethod;
+  method: FillRuleMethod;
+}
+
+export interface FillReportRow {
+  entity: string;
+  part: string;
+  column: string;
+  nullsFound: number;
+  filled: number;
+  ruleFilled: number;
+  llmFilled: number;
+  fallbackFilled: number;
+  percent: number;
+  method: FillMethod;
+  detail?: string;
+  value_used: string;
+}
+
+export interface NullFillOutput {
+  run_id?: string;
+  tables: WorkflowResultData['tables'];
+  fillReport: FillReportRow[];
+  fillEntries: FillCellEntry[];
+  domains: Record<string, FillDomain>;
+  filledCellMethods: Record<string, FillMethod>;
+  filledCellReasons?: Record<string, string>;
+  completedEntities: string[];
+  cancelled?: boolean;
+  nullsBefore: number;
+  nullsAfter: number;
+  llmCellsSent?: number;
+  llmCellsCapped?: number;
+  llmRequestsTotal?: number;
+  llmRequestsDone?: number;
+  rulesDurationMs?: number;
+  totalDurationMs?: number;
+  remainingEmptyColumns: Record<string, number>;
+  warnings?: string[];
+  completedAt?: string;
 }
 
 

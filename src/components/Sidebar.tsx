@@ -54,8 +54,7 @@ export function Sidebar({
             <IconDatabase size={18} />
           </div>
           <div className="sidebar-brand__info">
-            <span className="sidebar-brand__title">Agent Workbench</span>
-            <span className="sidebar-brand__version">v2.0 · Enterprise</span>
+            <span className="sidebar-brand__title">Data Orchestrator</span>
           </div>
         </div>
 
@@ -185,17 +184,7 @@ export function Sidebar({
                   <span className="sidebar-nav-item__sub">Schema + raw data &rarr; structured</span>
                 </div>
               </button>
-            </nav>
-          </div>
 
-          {/* ─── 4. CORRECTED STRUCTURED DATA ─── */}
-          <div className="sidebar-section">
-            <div className="sidebar-section__header">
-              <span className="sidebar-section__tag">04</span>
-              <span className="sidebar-section__title">CORRECTED STRUCTURED DATA</span>
-            </div>
-
-            <nav className="sidebar-nav">
               <button
                 type="button"
                 className={`sidebar-nav-item ${activePage === 'corrected_structured_data' ? 'sidebar-nav-item--active' : ''}`}
@@ -218,7 +207,7 @@ export function Sidebar({
         <div className="sidebar-footer">
           <div className="sidebar-footer__badge">
             <IconBot size={14} />
-            <span>Agent Workbench</span>
+            <span>Data Orchestrator</span>
           </div>
           <div className="sidebar-footer__desc">
             Independent agents connected via user requirements &amp; shared metadata.

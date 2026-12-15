@@ -3,10 +3,15 @@ import type { ConsolidatedSchema } from '../types/schema';
 import { normalizeConsolidatedSchema } from '../utils/schemaNormalizer';
 import { downloadConsolidatedSchema } from '../utils/schemaDownloader';
 import type { SchemaRunRecord } from '../utils/supabaseClient';
+import {
+  analyzeSchemaLinks,
+  buildConnectionsByTable,
+} from '../utils/schemaExplorerHelpers';
 import { SchemaSummaryCards } from './SchemaSummaryCards';
+import { LinkLegendCard } from './LinkLegendCard';
+import { TableConnectionsSection } from './TableConnectionsSection';
+import { ConnectionMatrixGrid } from './ConnectionMatrixGrid';
 import { TablesColumnsExplorer } from './TablesColumnsExplorer';
-import { MappingsAndUncertainties } from './MappingsAndUncertainties';
-import { SourceLineageInspector } from './SourceLineageInspector';
 import { RunHistoryDrawer } from './RunHistoryDrawer';
 import {
   IconTable,
@@ -19,6 +24,8 @@ import {
   IconWarning,
   IconSparkles,
 } from './Icons';
+import { PageContainer } from './PageContainer';
+import { PageHeader } from './PageHeader';
 
 interface SchemaExplorerPageProps {
   activeRawData: unknown;
@@ -31,11 +38,12 @@ interface SchemaExplorerPageProps {
   historyError?: string | null;
   onRetryLoadHistory?: () => void;
   onNavigateToUpload: () => void;
+  onOpenDiagram?: (entityName: string) => void;
 }
 
 export function SchemaExplorerPage({
   activeRawData,
-  activeRequirement,
+  activeRequirement: _activeRequirement,
   sourceDatasetNames = [],
   historyRuns,
   selectedRunId,
@@ -44,9 +52,12 @@ export function SchemaExplorerPage({
   historyError = null,
   onRetryLoadHistory,
   onNavigateToUpload,
+  onOpenDiagram,
 }: SchemaExplorerPageProps) {
   const [showHistoryDrawer, setShowHistoryDrawer] = useState(false);
   const [showJsonModal, setShowJsonModal] = useState(false);
+  const [showWeakLinks, setShowWeakLinks] = useState(false);
+  const [showSameNameLinks, setShowSameNameLinks] = useState(false);
   const [downloadNotification, setDownloadNotification] = useState<{
     type: 'success' | 'error';
     message: string;
@@ -116,22 +127,36 @@ export function SchemaExplorerPage({
     setSelectedColumnName(columnName);
   };
 
+  const mergedSourceDatasets = useMemo(() => {
+    return [...new Set([...normalizedSchema.source_datasets, ...sourceDatasetNames])]
+      .filter(Boolean)
+      .sort();
+  }, [normalizedSchema.source_datasets, sourceDatasetNames]);
+
+  const analyzedLinks = useMemo(
+    () =>
+      analyzeSchemaLinks(normalizedSchema, {
+        showWeakLinks,
+        showSameNameLinks,
+      }),
+    [normalizedSchema, showWeakLinks, showSameNameLinks]
+  );
+
+  const connectionsByTable = useMemo(
+    () => buildConnectionsByTable(normalizedSchema.entities, analyzedLinks.visibleLinks),
+    [normalizedSchema.entities, analyzedLinks.visibleLinks]
+  );
+
   const hasSchema = normalizedSchema.entities.length > 0;
 
   if (!hasSchema) {
     return (
-      <div className="visualisation-page" id="schema-explorer-page">
-        <header className="visualisation-header-bar">
-          <div>
-            <h1 className="visualisation-title">
-              <IconTable size={20} className="visualisation-title-icon" />
-              Schema Explorer
-            </h1>
-            <p className="visualisation-subtitle">
-              Inspect consolidated entities, columns, relationship mappings, and source lineage.
-            </p>
-          </div>
-          <div className="visualisation-header-bar__actions">
+      <PageContainer id="schema-explorer-page">
+        <PageHeader
+          icon={<IconTable size={20} />}
+          title="Schema Explorer"
+          subtitle="Tables, columns and source lineage of the consolidated schema."
+          actions={
             <button
               type="button"
               className="btn btn--secondary btn--sm"
@@ -141,8 +166,8 @@ export function SchemaExplorerPage({
               <IconClock size={14} />
               Run History ({historyRuns.length})
             </button>
-          </div>
-        </header>
+          }
+        />
 
         <div className="visualisation-empty-container">
           <div className="visualisation-empty-card">
@@ -187,33 +212,18 @@ export function SchemaExplorerPage({
           error={historyError}
           onRetry={onRetryLoadHistory}
         />
-      </div>
+      </PageContainer>
     );
   }
 
   return (
-    <div className="visualisation-page" id="schema-explorer-page">
-      {/* ─── Header & Action Toolbar ─── */}
-      <header className="visualisation-header-bar">
-        <div className="visualisation-header-bar__left">
-          <div className="page-breadcrumb">Schema Generation Agent / Schema Explorer</div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <h1 className="visualisation-title">
-              <IconTable size={20} className="visualisation-title-icon" />
-              Schema Explorer
-            </h1>
-            <span className="live-status-pill">
-              <IconCheck size={11} /> Consolidated Schema Ready
-            </span>
-            {(activeRequirement || activeRunRecord?.user_requirement) && (
-              <span className="requirement-pill">
-                Req: &ldquo;{activeRequirement || activeRunRecord?.user_requirement}&rdquo;
-              </span>
-            )}
-          </div>
-        </div>
-
-        <div className="visualisation-header-bar__actions">
+    <PageContainer id="schema-explorer-page">
+      <PageHeader
+        icon={<IconTable size={20} />}
+        title="Schema Explorer"
+        subtitle="Tables, columns and source lineage of the consolidated schema."
+        actions={
+          <>
           <button
             type="button"
             className="btn btn--primary btn--sm"
@@ -244,8 +254,9 @@ export function SchemaExplorerPage({
             <IconClock size={14} />
             Run History ({historyRuns.length})
           </button>
-        </div>
-      </header>
+          </>
+        }
+      />
 
       {/* Historical Snapshot Banner */}
       {isViewingHistorical && activeRunRecord && (
@@ -307,42 +318,56 @@ export function SchemaExplorerPage({
 
       {/* ─── Explorer Workspace ─── */}
       <div className="visualisation-content-wrapper">
-        {/* Schema Overview Cards */}
-        <div style={{ marginBottom: 20 }}>
-          <SchemaSummaryCards summary={normalizedSchema.summary} />
-        </div>
+        {/* 1. Summary in plain words */}
+        <SchemaSummaryCards
+          tablesCount={normalizedSchema.summary.total_entities}
+          columnsCount={normalizedSchema.summary.total_columns}
+          linksCount={analyzedLinks.counts.total}
+          sureCount={analyzedLinks.counts.sure}
+          likelyCount={analyzedLinks.counts.likely}
+          notSureCount={analyzedLinks.counts.notSure}
+          sameNameCount={analyzedLinks.counts.sameName}
+        />
 
-        {/* Tables & Columns Explorer */}
-        <div style={{ marginBottom: 24 }}>
-          <TablesColumnsExplorer
-            entities={normalizedSchema.entities}
-            sourceDatasets={sourceDatasetNames}
-            selectedEntityName={selectedEntityName}
-            selectedColumnName={selectedColumnName}
-            onSelectEntity={handleSelectEntity}
-            onSelectColumn={handleSelectColumn}
-          />
-        </div>
+        {/* 2. Link legend */}
+        <LinkLegendCard
+          sureCount={analyzedLinks.counts.sure}
+          likelyCount={analyzedLinks.counts.likely}
+          notSureCount={analyzedLinks.counts.notSure}
+          sameNameCount={analyzedLinks.counts.sameName}
+          totalSameNameAvailable={analyzedLinks.allSameNameLinks.length}
+          weakLinksCount={analyzedLinks.weakSchemaLinks.length}
+          showWeakLinks={showWeakLinks}
+          onToggleWeakLinks={() => setShowWeakLinks((v) => !v)}
+          showSameNameLinks={showSameNameLinks}
+          onToggleSameNameLinks={() => setShowSameNameLinks((v) => !v)}
+        />
 
-        {/* Relationships Details & Uncertainty Cards */}
-        <div style={{ marginBottom: 24 }}>
-          <MappingsAndUncertainties
-            relationships={normalizedSchema.relationships}
-            uncertainties={normalizedSchema.uncertainties}
-            sourceMappings={normalizedSchema.source_mappings}
-          />
-        </div>
+        {/* 3. How your tables connect */}
+        <TableConnectionsSection
+          entities={normalizedSchema.entities}
+          connectionsByTable={connectionsByTable}
+          highlightedTable={selectedEntityName}
+          onFocusTableCard={handleSelectEntity}
+          onOpenDiagram={(entityName) => onOpenDiagram?.(entityName)}
+        />
 
-        {/* Source Lineage Inspection */}
-        <div style={{ marginBottom: 32 }}>
-          <SourceLineageInspector
-            entities={normalizedSchema.entities}
-            selectedEntityName={selectedEntityName}
-            selectedColumnName={selectedColumnName}
-            onSelectEntity={handleSelectEntity}
-            onSelectColumn={handleSelectColumn}
-          />
-        </div>
+        {/* 4. Simple connection grid */}
+        <ConnectionMatrixGrid
+          entities={normalizedSchema.entities}
+          links={analyzedLinks.visibleLinks}
+        />
+
+        {/* 5. Columns, simplified */}
+        <TablesColumnsExplorer
+          entities={normalizedSchema.entities}
+          sourceDatasets={mergedSourceDatasets}
+          selectedEntityName={selectedEntityName}
+          selectedColumnName={selectedColumnName}
+          onSelectEntity={handleSelectEntity}
+          onSelectColumn={handleSelectColumn}
+          onClearColumnSelection={() => setSelectedColumnName(null)}
+        />
       </div>
 
       {/* Run History Drawer */}
@@ -396,6 +421,6 @@ export function SchemaExplorerPage({
           </div>
         </div>
       )}
-    </div>
+    </PageContainer>
   );
 }

@@ -5,17 +5,9 @@ import { downloadConsolidatedSchema } from '../utils/schemaDownloader';
 import type { SchemaRunRecord } from '../utils/supabaseClient';
 import { SchemaDiagram } from './SchemaDiagram';
 import { RunHistoryDrawer } from './RunHistoryDrawer';
-import {
-  IconLayers,
-  IconClock,
-  IconCheck,
-  IconCode,
-  IconX,
-  IconUpload,
-  IconDownload,
-  IconWarning,
-  IconSparkles,
-} from './Icons';
+import { IconLayers, IconClock, IconCheck, IconCode, IconX, IconUpload, IconDownload, IconWarning, IconSparkles } from './Icons';
+import { PageContainer } from './PageContainer';
+import { PageHeader } from './PageHeader';
 
 interface SchemaVisualisationPageProps {
   activeRawData: unknown;
@@ -28,11 +20,12 @@ interface SchemaVisualisationPageProps {
   historyError?: string | null;
   onRetryLoadHistory?: () => void;
   onNavigateToUpload: () => void;
+  focusedEntityName?: string | null;
 }
 
 export function SchemaVisualisationPage({
   activeRawData,
-  activeRequirement,
+  activeRequirement: _activeRequirement,
   sourceDatasetNames: _sourceDatasetNames = [],
   historyRuns,
   selectedRunId,
@@ -41,6 +34,7 @@ export function SchemaVisualisationPage({
   historyError = null,
   onRetryLoadHistory,
   onNavigateToUpload,
+  focusedEntityName = null,
 }: SchemaVisualisationPageProps) {
   const [showHistoryDrawer, setShowHistoryDrawer] = useState(false);
   const [showJsonModal, setShowJsonModal] = useState(false);
@@ -117,18 +111,12 @@ export function SchemaVisualisationPage({
 
   if (!hasSchema) {
     return (
-      <div className="visualisation-page" id="schema-visualisation-page">
-        <header className="visualisation-header-bar">
-          <div>
-            <h1 className="visualisation-title">
-              <IconLayers size={20} className="visualisation-title-icon" />
-              Visualisation
-            </h1>
-            <p className="visualisation-subtitle">
-              Interactive ER diagram of consolidated schema tables and relationships.
-            </p>
-          </div>
-          <div className="visualisation-header-bar__actions">
+      <PageContainer id="schema-visualisation-page">
+        <PageHeader
+          icon={<IconLayers size={20} />}
+          title="Visualisation"
+          subtitle="Full-page ER diagram of the consolidated schema."
+          actions={
             <button
               type="button"
               className="btn btn--secondary btn--sm"
@@ -138,8 +126,8 @@ export function SchemaVisualisationPage({
               <IconClock size={14} />
               Run History ({historyRuns.length})
             </button>
-          </div>
-        </header>
+          }
+        />
 
         <div className="visualisation-empty-container">
           <div className="visualisation-empty-card">
@@ -184,33 +172,18 @@ export function SchemaVisualisationPage({
           error={historyError}
           onRetry={onRetryLoadHistory}
         />
-      </div>
+      </PageContainer>
     );
   }
 
   return (
-    <div className="visualisation-page" id="schema-visualisation-page" style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
-      {/* ─── Header & Action Toolbar ─── */}
-      <header className="visualisation-header-bar">
-        <div className="visualisation-header-bar__left">
-          <div className="page-breadcrumb">Schema Generation Agent / Visualisation</div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <h1 className="visualisation-title">
-              <IconLayers size={20} className="visualisation-title-icon" />
-              Visualisation
-            </h1>
-            <span className="live-status-pill">
-              <IconCheck size={11} /> Consolidated Schema Ready
-            </span>
-            {(activeRequirement || activeRunRecord?.user_requirement) && (
-              <span className="requirement-pill">
-                Req: &ldquo;{activeRequirement || activeRunRecord?.user_requirement}&rdquo;
-              </span>
-            )}
-          </div>
-        </div>
-
-        <div className="visualisation-header-bar__actions">
+    <PageContainer id="schema-visualisation-page">
+      <PageHeader
+        icon={<IconLayers size={20} />}
+        title="Visualisation"
+        subtitle="Full-page ER diagram of the consolidated schema."
+        actions={
+          <>
           <button
             type="button"
             className="btn btn--primary btn--sm"
@@ -241,8 +214,9 @@ export function SchemaVisualisationPage({
             <IconClock size={14} />
             Run History ({historyRuns.length})
           </button>
-        </div>
-      </header>
+          </>
+        }
+      />
 
       {/* Historical Snapshot Banner */}
       {isViewingHistorical && activeRunRecord && (
@@ -337,6 +311,8 @@ export function SchemaVisualisationPage({
               relationships={normalizedSchema.relationships}
               selectedEntityName={selectedEntityName}
               selectedColumnName={selectedColumnName}
+              focusedEntityName={focusedEntityName}
+              showConnectionsList
               onSelectEntity={handleSelectEntity}
               onSelectColumn={handleSelectColumn}
             />
@@ -395,6 +371,6 @@ export function SchemaVisualisationPage({
           </div>
         </div>
       )}
-    </div>
+    </PageContainer>
   );
 }

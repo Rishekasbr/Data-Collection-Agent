@@ -1,7 +1,7 @@
 // ─── Centralized Supabase REST Client ──────────────────────────────
 // Uses standard PostgREST REST API endpoints without heavy external dependencies.
 
-import { SUPABASE_URL, SUPABASE_ANON_KEY } from '../config';
+import { APP_CONFIG, SUPABASE_URL, SUPABASE_ANON_KEY } from '../config';
 
 export interface DatasetSourceRow {
   id: string | number;
@@ -247,11 +247,12 @@ export function deduplicateDatasetRows(rows: DatasetSourceRow[]): DatasetSourceR
 }
 
 const REAL_TABLE_COLUMNS =
-  'id,dataset_name,platform,source_url,download_url,file_name,file_type,request_topic,collected_at';
+  'id,dataset_name,platform,source_url,download_url,file_name,file_type,request_topic,collection_run_id,collected_at';
 
 export async function fetchDatasetSources(
   tableName: 'dataset_sources' | 'dataset_sources_huggingface' | 'github_dataset_sources' | 'zenodo_dataset_sources',
-  topicFilter?: string
+  topicFilter?: string,
+  runId?: string
 ): Promise<{ data: DatasetSourceRow[]; error: string | null; matchedByTopic?: boolean }> {
   const defaultPlat = TABLE_DEFAULT_PLATFORMS[tableName] || 'Dataset Source';
 
@@ -260,6 +261,12 @@ export async function fetchDatasetSources(
     const local = getLocalData<Record<string, unknown>>(tableName).map((r) =>
       normalizeDatasetRow(r, defaultPlat)
     );
+    if (runId) {
+      const runFiltered = local.filter((r) => r.collection_run_id === runId);
+      if (runFiltered.length > 0) {
+        return { data: deduplicateDatasetRows(runFiltered), error: null, matchedByTopic: false };
+      }
+    }
     if (topicFilter && topicFilter.trim()) {
       const topicFiltered = local.filter((r) =>
         r.request_topic?.toLowerCase().includes(topicFilter.toLowerCase())
@@ -271,7 +278,23 @@ export async function fetchDatasetSources(
     return { data: deduplicateDatasetRows(local), error: null, matchedByTopic: false };
   }
 
-  // 1. If topic filter is provided, query using real column request_topic
+  if (runId) {
+    const runRes = await postgrestRequest<Record<string, unknown>[]>(
+      `${tableName}?select=${REAL_TABLE_COLUMNS}&collection_run_id=eq.${encodeURIComponent(runId)}&order=collected_at.desc.nullslast`
+    );
+
+    if (runRes.error) {
+      return { data: [], error: runRes.error, matchedByTopic: false };
+    }
+    if (runRes.data && runRes.data.length > 0) {
+      const normalized = deduplicateDatasetRows(runRes.data.map((r) => normalizeDatasetRow(r, defaultPlat)));
+      return { data: normalized, error: null, matchedByTopic: false };
+    }
+  }
+
+  let topicError: string | null = null;
+
+  // Fall back to the topic filter when no rows match the active run.
   if (topicFilter && topicFilter.trim()) {
     const cleanFilter = topicFilter.trim().replace(/…$/, '');
     const topicRes = await postgrestRequest<Record<string, unknown>[]>(
@@ -282,9 +305,10 @@ export async function fetchDatasetSources(
       const normalized = deduplicateDatasetRows(topicRes.data.map((r) => normalizeDatasetRow(r, defaultPlat)));
       return { data: normalized, error: null, matchedByTopic: true };
     }
+    topicError = topicRes.error;
   }
 
-  // 2. Resilient fallback: Always query all real columns from the table ordered by collected_at
+  // Final fallback: query all real columns ordered by collected_at.
   const allRes = await postgrestRequest<Record<string, unknown>[]>(
     `${tableName}?select=${REAL_TABLE_COLUMNS}&order=collected_at.desc.nullslast`
   );
@@ -301,13 +325,14 @@ export async function fetchDatasetSources(
   // Return any database error encountered so the UI displays the true reason
   return {
     data: [],
-    error: allRes.error,
+    error: allRes.error || topicError,
     matchedByTopic: false,
   };
 }
 
 export async function fetchAllDatasetSources(
-  topicFilter?: string
+  topicFilter?: string,
+  runId?: string
 ): Promise<{
   kaggle: DatasetSourceRow[];
   huggingface: DatasetSourceRow[];
@@ -317,10 +342,10 @@ export async function fetchAllDatasetSources(
   matchedByTopic: boolean;
 }> {
   const [kaggleRes, hfRes, githubRes, zenodoRes] = await Promise.all([
-    fetchDatasetSources('dataset_sources', topicFilter),
-    fetchDatasetSources('dataset_sources_huggingface', topicFilter),
-    fetchDatasetSources('github_dataset_sources', topicFilter),
-    fetchDatasetSources('zenodo_dataset_sources', topicFilter),
+    fetchDatasetSources('dataset_sources', topicFilter, runId),
+    fetchDatasetSources('dataset_sources_huggingface', topicFilter, runId),
+    fetchDatasetSources('github_dataset_sources', topicFilter, runId),
+    fetchDatasetSources('zenodo_dataset_sources', topicFilter, runId),
   ]);
 
   const anyError = kaggleRes.error || hfRes.error || githubRes.error || zenodoRes.error;
@@ -604,4 +629,191 @@ export async function saveSchemaRun(run: SchemaRunRecord): Promise<SchemaRunReco
   }
 
   return run;
+}
+
+// ─── 5. U-to-S Result Storage Helpers (strictly scoped to run_id) ───
+
+export interface StorageObjectEntry {
+  name: string;
+  id?: string | null;
+}
+
+export interface StorageCallResult<T> {
+  data: T | null;
+  error: string | null;
+  accessDenied: boolean;
+}
+
+const STORAGE_ACCESS_DENIED_MESSAGE =
+  'No read access to the result bucket. Add a Storage read policy for the bucket or use the workflow response.';
+
+function isStorageAccessDenied(status: number, bodyText: string): boolean {
+  if (status === 401 || status === 403) return true;
+  return /"statusCode"\s*:\s*"?(?:401|403)"?|unauthorized|row-level security|permission denied|violates.*policy/i.test(bodyText);
+}
+
+function assertSafeRunId(runId: string): string {
+  const clean = runId.trim().replace(/^\/+|\/+$/g, '');
+  if (!clean || clean.includes('..') || clean.includes('/')) {
+    throw new Error('Invalid run_id for Supabase Storage lookup.');
+  }
+  return clean;
+}
+
+export async function listUtosRunObjects(
+  runId: string,
+  bucket = APP_CONFIG.storageBucket,
+  signal?: AbortSignal
+): Promise<StorageCallResult<StorageObjectEntry[]>> {
+  if (!isSupabaseConfigured()) {
+    return { data: null, error: 'Supabase URL or Anon Key is not configured.', accessDenied: false };
+  }
+  const cleanRunId = assertSafeRunId(runId);
+  const cleanUrl = SUPABASE_URL.replace(/\/+$/, '');
+  const anonKey = getSupabaseAnonKey();
+  try {
+    const res = await fetch(`${cleanUrl}/storage/v1/object/list/${encodeURIComponent(bucket)}`, {
+      method: 'POST',
+      headers: {
+        apikey: anonKey,
+        Authorization: `Bearer ${anonKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ prefix: cleanRunId, limit: 1000, offset: 0 }),
+      signal,
+    });
+    const rawText = await res.text();
+    if (!res.ok) {
+      if (isStorageAccessDenied(res.status, rawText)) {
+        return { data: null, error: STORAGE_ACCESS_DENIED_MESSAGE, accessDenied: true };
+      }
+      return { data: null, error: `HTTP ${res.status}: ${rawText || res.statusText}`, accessDenied: false };
+    }
+    const parsed: unknown = rawText ? JSON.parse(rawText) : [];
+    const entries = Array.isArray(parsed)
+      ? parsed
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .map((item) => ({
+            name: String(item.name || '').replace(/^\/+/, ''),
+            id: typeof item.id === 'string' ? item.id : null,
+          }))
+          .filter((item) => {
+            if (!item.name) return false;
+            if (!item.name.includes('/')) return true;
+            return item.name.startsWith(`${cleanRunId}/`);
+          })
+          .map((item) => ({
+            ...item,
+            name: item.name.startsWith(`${cleanRunId}/`) ? item.name.slice(cleanRunId.length + 1) : item.name,
+          }))
+      : [];
+    return { data: entries, error: null, accessDenied: false };
+  } catch (error) {
+    return {
+      data: null,
+      error: error instanceof Error ? error.message : 'Network error listing result files.',
+      accessDenied: false,
+    };
+  }
+}
+
+export async function downloadUtosRunObject<T = unknown>(
+  runId: string,
+  filename: string,
+  bucket = APP_CONFIG.storageBucket,
+  signal?: AbortSignal
+): Promise<StorageCallResult<T>> {
+  if (!isSupabaseConfigured()) {
+    return { data: null, error: 'Supabase URL or Anon Key is not configured.', accessDenied: false };
+  }
+  const cleanRunId = assertSafeRunId(runId);
+  const cleanFile = filename.trim().replace(/^\/+/, '');
+  if (!cleanFile || cleanFile.includes('/') || cleanFile.includes('..')) {
+    return { data: null, error: 'Invalid object filename.', accessDenied: false };
+  }
+  const cleanUrl = SUPABASE_URL.replace(/\/+$/, '');
+  const anonKey = getSupabaseAnonKey();
+  try {
+    const res = await fetch(
+      `${cleanUrl}/storage/v1/object/${encodeURIComponent(bucket)}/${encodeURIComponent(cleanRunId)}/${encodeURIComponent(cleanFile)}`,
+      {
+        method: 'GET',
+        headers: {
+          apikey: anonKey,
+          Authorization: `Bearer ${anonKey}`,
+        },
+        signal,
+      }
+    );
+    const rawText = await res.text();
+    if (!res.ok) {
+      if (isStorageAccessDenied(res.status, rawText)) {
+        return { data: null, error: STORAGE_ACCESS_DENIED_MESSAGE, accessDenied: true };
+      }
+      return { data: null, error: `HTTP ${res.status}: ${rawText || res.statusText}`, accessDenied: false };
+    }
+    return { data: JSON.parse(rawText) as T, error: null, accessDenied: false };
+  } catch (error) {
+    return {
+      data: null,
+      error: error instanceof Error ? error.message : 'Network error downloading result file.',
+      accessDenied: false,
+    };
+  }
+}
+
+export async function createUtosSignedUrl(
+  runId: string,
+  filename: string,
+  expiresIn = 3600,
+  bucket = APP_CONFIG.storageBucket,
+  signal?: AbortSignal
+): Promise<StorageCallResult<string>> {
+  if (!isSupabaseConfigured()) {
+    return { data: null, error: 'Supabase URL or Anon Key is not configured.', accessDenied: false };
+  }
+  const cleanRunId = assertSafeRunId(runId);
+  const cleanFile = filename.trim().replace(/^\/+/, '');
+  if (!cleanFile || cleanFile.includes('/') || cleanFile.includes('..')) {
+    return { data: null, error: 'Invalid object filename.', accessDenied: false };
+  }
+  const cleanUrl = SUPABASE_URL.replace(/\/+$/, '');
+  const anonKey = getSupabaseAnonKey();
+  try {
+    const res = await fetch(
+      `${cleanUrl}/storage/v1/object/sign/${encodeURIComponent(bucket)}/${encodeURIComponent(cleanRunId)}/${encodeURIComponent(cleanFile)}`,
+      {
+        method: 'POST',
+        headers: {
+          apikey: anonKey,
+          Authorization: `Bearer ${anonKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ expiresIn }),
+        signal,
+      }
+    );
+    const rawText = await res.text();
+    if (!res.ok) {
+      if (isStorageAccessDenied(res.status, rawText)) {
+        return { data: null, error: STORAGE_ACCESS_DENIED_MESSAGE, accessDenied: true };
+      }
+      return { data: null, error: `HTTP ${res.status}: ${rawText || res.statusText}`, accessDenied: false };
+    }
+    const parsed = JSON.parse(rawText) as { signedURL?: string; signedUrl?: string };
+    const signedPath = parsed.signedURL || parsed.signedUrl || '';
+    if (!signedPath) {
+      return { data: null, error: 'Supabase sign response did not include signedURL.', accessDenied: false };
+    }
+    const fullUrl = signedPath.startsWith('http')
+      ? signedPath
+      : `${cleanUrl}/storage/v1${signedPath.startsWith('/') ? '' : '/'}${signedPath}`;
+    return { data: fullUrl, error: null, accessDenied: false };
+  } catch (error) {
+    return {
+      data: null,
+      error: error instanceof Error ? error.message : 'Network error signing result URL.',
+      accessDenied: false,
+    };
+  }
 }

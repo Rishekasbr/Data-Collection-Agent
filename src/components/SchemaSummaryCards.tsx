@@ -1,82 +1,78 @@
 import type { SchemaSummary } from '../types/schema';
-import { IconDatabase, IconTable, IconLink, IconCheck, IconWarning } from './Icons';
+import { LINK_STATUS_LABELS } from '../utils/schemaExplorerHelpers';
+import { IconDatabase, IconTable, IconLink } from './Icons';
 
 interface SchemaSummaryCardsProps {
-  summary: SchemaSummary;
+  summary?: SchemaSummary;
+  tablesCount?: number;
+  columnsCount?: number;
+  linksCount?: number;
+  sureCount?: number;
+  likelyCount?: number;
+  notSureCount?: number;
+  sameNameCount?: number;
 }
 
-export function SchemaSummaryCards({ summary }: SchemaSummaryCardsProps) {
+export function SchemaSummaryCards({
+  summary,
+  tablesCount: tablesProp,
+  columnsCount: columnsProp,
+  linksCount: linksProp,
+  sureCount: sureProp,
+  likelyCount: likelyProp,
+  notSureCount: notSureProp,
+  sameNameCount: sameNameProp,
+}: SchemaSummaryCardsProps) {
+  const tablesCount = tablesProp ?? summary?.total_entities ?? 0;
+  const columnsCount = columnsProp ?? summary?.total_columns ?? 0;
+  const sureCount = sureProp ?? summary?.confirmed_relationships ?? 0;
+  const likelyCount = likelyProp ?? summary?.suggested_relationships ?? 0;
+  const notSureCount = notSureProp ?? summary?.uncertain_relationships ?? 0;
+  const sameNameCount = sameNameProp ?? 0;
+  const linksCount = linksProp ?? (sureCount + likelyCount + notSureCount + sameNameCount);
+
   return (
-    <div className="summary-grid" style={{ marginBottom: 24 }}>
-      <div className="metric-card">
-        <div className="metric-card__header">
-          <span className="metric-card__label">Consolidated Entities</span>
-          <div className="metric-card__icon metric-card__icon--primary">
-            <IconDatabase size={18} />
-          </div>
-        </div>
-        <div className="metric-card__value">{summary.total_entities}</div>
-        <div className="metric-card__subtext">Target schema tables</div>
-      </div>
+    <div style={{ marginBottom: 24 }}>
+      <p className="explorer-summary-sentence">
+        Your data has <strong>{tablesCount}</strong> table{tablesCount === 1 ? '' : 's'} and{' '}
+        <strong>{columnsCount}</strong> column{columnsCount === 1 ? '' : 's'}.{' '}
+        <strong>{linksCount}</strong> link{linksCount === 1 ? '' : 's'} connect them.
+      </p>
 
-      <div className="metric-card">
-        <div className="metric-card__header">
-          <span className="metric-card__label">Total Columns</span>
-          <div className="metric-card__icon metric-card__icon--info">
-            <IconTable size={18} />
+      <div className="summary-grid">
+        <div className="metric-card">
+          <div className="metric-card__header">
+            <span className="metric-card__label">Tables</span>
+            <div className="metric-card__icon metric-card__icon--primary">
+              <IconDatabase size={18} />
+            </div>
           </div>
+          <div className="metric-card__value">{tablesCount}</div>
+          <div className="metric-card__subtext">Consolidated tables</div>
         </div>
-        <div className="metric-card__value">{summary.total_columns}</div>
-        <div className="metric-card__subtext">Consolidated attributes</div>
-      </div>
 
-      <div className="metric-card">
-        <div className="metric-card__header">
-          <span className="metric-card__label">Total Relationships</span>
-          <div className="metric-card__icon metric-card__icon--accent">
-            <IconLink size={18} />
+        <div className="metric-card">
+          <div className="metric-card__header">
+            <span className="metric-card__label">Columns</span>
+            <div className="metric-card__icon metric-card__icon--info">
+              <IconTable size={18} />
+            </div>
           </div>
+          <div className="metric-card__value">{columnsCount}</div>
+          <div className="metric-card__subtext">Fields across all tables</div>
         </div>
-        <div className="metric-card__value">{summary.total_relationships}</div>
-        <div className="metric-card__subtext">
-          {summary.suggested_relationships && summary.suggested_relationships > 0
-            ? `${summary.confirmed_relationships} confirmed · ${summary.suggested_relationships} suggested`
-            : 'Inter-entity connections'}
-        </div>
-      </div>
 
-      <div className="metric-card">
-        <div className="metric-card__header">
-          <span className="metric-card__label">Confirmed Relationships</span>
-          <div className="metric-card__icon metric-card__icon--success">
-            <IconCheck size={18} />
+        <div className="metric-card">
+          <div className="metric-card__header">
+            <span className="metric-card__label">Links</span>
+            <div className="metric-card__icon metric-card__icon--accent">
+              <IconLink size={18} />
+            </div>
           </div>
-        </div>
-        <div className="metric-card__value" style={{ color: 'var(--color-success)' }}>
-          {summary.confirmed_relationships}
-        </div>
-        <div className="metric-card__subtext">
-          {summary.total_relationships > 0
-            ? `${Math.round((summary.confirmed_relationships / summary.total_relationships) * 100)}% verified`
-            : 'Verified connections'}
-        </div>
-      </div>
-
-      <div className="metric-card">
-        <div className="metric-card__header">
-          <span className="metric-card__label">Uncertain Mappings</span>
-          <div className="metric-card__icon metric-card__icon--warning">
-            <IconWarning size={18} />
+          <div className="metric-card__value">{linksCount}</div>
+          <div className="metric-card__subtext">
+            {sureCount} {LINK_STATUS_LABELS.sure.toLowerCase()} · {likelyCount} {LINK_STATUS_LABELS.likely.toLowerCase()} · {notSureCount} {LINK_STATUS_LABELS.not_sure.toLowerCase()} · {sameNameCount} {LINK_STATUS_LABELS.same_name.toLowerCase()}
           </div>
-        </div>
-        <div
-          className="metric-card__value"
-          style={{ color: summary.uncertain_mappings > 0 ? 'var(--color-warning)' : 'var(--color-text-secondary)' }}
-        >
-          {summary.uncertain_mappings}
-        </div>
-        <div className="metric-card__subtext">
-          {summary.uncertain_mappings > 0 ? 'Require human verification' : 'None flagged'}
         </div>
       </div>
     </div>
