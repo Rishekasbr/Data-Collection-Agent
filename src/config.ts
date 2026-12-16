@@ -61,13 +61,13 @@ export const SUPABASE_ANON_KEY = envString(
 /** Data Collector Agent Webhook URL */
 export const DATA_COLLECTOR_WEBHOOK_URL = envString(
   'VITE_DATA_COLLECTOR_WEBHOOK_URL',
-  'https://api.agents.snsihub.ai/webhook/cd87e46f-40fa-484d-8e2d-c1b212278a3f'
+  'https://api.agents.snsihub.ai/webhook/cd87e46f-40fa-484d-8e2d-c1b212278a3'
 );
 
 /** Data Collector Agent Test Webhook URL */
 export const DATA_COLLECTOR_WEBHOOK_TEST_URL = envString(
   'VITE_DATA_COLLECTOR_WEBHOOK_TEST_URL',
-  'https://api.agents.snsihub.ai/webhook-test/cd87e46f-40fa-484d-8e2d-c1b212278a3f'
+  'https://api.agents.snsihub.ai/webhook-test/cd87e46f-40fa-484d-8e2d-c1b212278a3'
 );
 
 /** Schema Generation Webhook URL (aliases VITE_SCHEMA_GENERATION_WEBHOOK_URL or VITE_SCHEMA_WORKFLOW_WEBHOOK_URL) */
@@ -177,7 +177,9 @@ export const WEBHOOK_TIMEOUT_MS = APP_CONFIG.webhookTimeoutMs;
 export function resolveWebhookUrl(url: string): string {
   if (!url) return '';
   const metaEnv = (import.meta as ImportMeta & { env?: { DEV?: boolean } }).env;
-  if ('window' in globalThis && metaEnv?.DEV) {
+  const host = (globalThis as { location?: { hostname?: string } }).location?.hostname ?? '';
+  const isLocalHost = /^(localhost|127\.0\.0\.1)$/i.test(host);
+  if ('window' in globalThis && (metaEnv?.DEV || isLocalHost)) {
     if (url.startsWith('https://api.agents.snsihub.ai')) {
       return url.replace('https://api.agents.snsihub.ai', '/api-agents');
     }

@@ -1,9 +1,9 @@
 import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
-import type { UploadedFile, DatasetInfo, SubmissionResult, UserRequirements, CollectionRunContext } from './types';
+import type { UploadedFile, DatasetInfo, SubmissionResult, CollectionRunContext } from './types';
 import { allocateDatasetName, parseUploadedDatasetFile, stripFileExtension } from './utils/datasetFileParser';
 import { Navbar } from './components/Navbar';
 import { Sidebar, type ActiveNavPage } from './components/Sidebar';
-import { DataGenerationChatPage, deriveTopicFromMessage } from './components/DataGenerationChatPage';
+import { DataGenerationChatPage } from './components/DataGenerationChatPage';
 import { CollectedDatasetsPage } from './components/CollectedDatasetsPage';
 import { SchemaUploadPage } from './components/SchemaUploadPage';
 import { SchemaVisualisationPage } from './components/SchemaVisualisationPage';
@@ -11,11 +11,12 @@ import { SchemaExplorerPage } from './components/SchemaExplorerPage';
 import { UtosDatasetGenerationPage } from './components/UtosDatasetGenerationPage';
 import { CorrectedStructuredDataPage } from './components/CorrectedStructuredDataPage.tsx';
 import {
+  clearLegacySchemaCacheOnce,
   fetchSchemaRunsWithStatus,
   saveSchemaRun,
   type SchemaRunRecord,
 } from './utils/supabaseClient';
-import { normalizeConsolidatedSchema } from './utils/schemaNormalizer';
+import { describeResponseTopLevelKeys, normalizeConsolidatedSchema } from './utils/schemaNormalizer';
 import type { WorkflowResultEnvelope } from './types/utos';
 import {
   clearWorkflowResult,
@@ -30,37 +31,99 @@ import {
 
 let datasetIdCounter = 1;
 
+const VALID_NAV_PAGES: readonly ActiveNavPage[] = [
+  'data_gen_chat',
+  'data_gen_datasets',
+  'schema_gen_upload',
+  'schema_gen_visualisation',
+  'schema_gen_explorer',
+  'utos_dataset_generation',
+  'corrected_structured_data',
+];
+
+function isValidNavPage(value: string | null): value is ActiveNavPage {
+  return Boolean(value && (VALID_NAV_PAGES as readonly string[]).includes(value));
+}
+
+function readInitialRouteState(): {
+  page: ActiveNavPage;
+  runContext: CollectionRunContext | null;
+} {
+  if (typeof window === 'undefined') {
+    return { page: 'data_gen_chat', runContext: null };
+  }
+  const params = new URLSearchParams(window.location.search);
+  const runParam = params.get('run')?.trim() || '';
+  const pageParam = params.get('page');
+
+  if (runParam) {
+    return {
+      page: 'data_gen_datasets',
+      runContext: {
+        runId: runParam,
+        topic: '',
+        timestamp: '',
+      },
+    };
+  }
+
+  return {
+    page: isValidNavPage(pageParam) ? pageParam : 'data_gen_chat',
+    runContext: null,
+  };
+}
+
 function App() {
-  const [activePage, setActivePage] = useState<ActiveNavPage>('data_gen_chat');
+  const initialRoute = useMemo(() => readInitialRouteState(), []);
+  const [activePage, setActivePage] = useState<ActiveNavPage>(initialRoute.page);
   const [focusedDiagramEntity, setFocusedDiagramEntity] = useState<string | null>(null);
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [topicFilterForDatasets, setTopicFilterForDatasets] = useState<string>('');
-  const [activeCollectionRun, setActiveCollectionRun] = useState<CollectionRunContext | null>(null);
+  const [activeCollectionRun, setActiveCollectionRun] = useState<CollectionRunContext | null>(
+    initialRoute.runContext
+  );
+
+  // Sync active page and ?run=... query parameter in URL so refresh preserves state
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    params.set('page', activePage);
+    if (activePage === 'data_gen_datasets' && activeCollectionRun?.runId) {
+      params.set('run', activeCollectionRun.runId);
+    } else {
+      params.delete('run');
+    }
+    const nextSearch = params.toString();
+    const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`;
+    if (`${window.location.pathname}${window.location.search}` !== nextUrl) {
+      window.history.replaceState(null, '', nextUrl);
+    }
+  }, [activePage, activeCollectionRun]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePopState = () => {
+      const route = readInitialRouteState();
+      setActivePage(route.page);
+      setActiveCollectionRun(route.runContext);
+      setTopicFilterForDatasets('');
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
 
   // ─── Manual Dataset Upload State (Preserved across all navigation) ─
   const [uploadedFiles, setUploadedFiles] = useState<UploadedFile[]>([]);
   const [datasets, setDatasets] = useState<DatasetInfo[]>([]);
-  const [userRequirements, setUserRequirements] = useState<UserRequirements>(() => {
-    try {
-      const saved = localStorage.getItem('dc_agent_user_requirements');
-      if (saved) return JSON.parse(saved);
-    } catch {
-      // Ignored
-    }
-    return {
-      messages: [],
-      active_requirement: '',
-    };
-  });
 
-  // Keep requirements saved across page refreshes and navigation
+  // Ensure previously persisted schema goals are never restored
   useEffect(() => {
     try {
-      localStorage.setItem('dc_agent_user_requirements', JSON.stringify(userRequirements));
+      localStorage.removeItem('dc_agent_user_requirements');
     } catch {
       // Ignored
     }
-  }, [userRequirements]);
+  }, []);
   const [isProcessing, setIsProcessing] = useState(false);
   const [processingMessage, setProcessingMessage] = useState('');
   const [processingProgress, setProcessingProgress] = useState(0);
@@ -155,6 +218,7 @@ function App() {
   }, []);
 
   useEffect(() => {
+    clearLegacySchemaCacheOnce();
     loadHistory();
   }, [loadHistory]);
 
@@ -338,9 +402,21 @@ function App() {
 
   const handleSubmissionComplete = useCallback(
     async (result: SubmissionResult) => {
-      setSubmissionResult(result);
+      if (result.status === 'success') {
+        const normalized = normalizeConsolidatedSchema(result.responseBody, undefined, datasets);
+        if (!normalized || normalized.entities.length === 0) {
+          const topKeys = describeResponseTopLevelKeys(result.responseBody);
+          const emptyErrResult: SubmissionResult = {
+            ...result,
+            status: 'error',
+            errorMessage: `Workflow completed, but no entities were found in the response. Top-level keys: ${topKeys}`,
+          };
+          setSubmissionResult(emptyErrResult);
+          return;
+        }
 
-      if (result.status === 'success' && result.responseBody) {
+        setSubmissionResult(result);
+
         // Extract workflow execution ID or fallback to executionId/id
         const bodyObj =
           result.responseBody && typeof result.responseBody === 'object'
@@ -361,7 +437,6 @@ function App() {
         }
         lastSavedExecutionRef.current = executionId;
 
-        const normalized = normalizeConsolidatedSchema(result.responseBody);
         const existingSuccessRuns = historyRuns.filter((r) => r.status === 'success').length;
         const runNumber = existingSuccessRuns + 1;
         const runId = `run-${Date.now()}`;
@@ -370,12 +445,11 @@ function App() {
           id: runId,
           workflow_execution_id: executionId,
           schema_name: `Consolidated Schema — Run ${String(runNumber).padStart(3, '0')}`,
-          user_requirement: userRequirements.active_requirement || undefined,
           source_dataset_names: datasets.map((d) => d.dataset_name),
-          source_table_count: normalized ? normalized.entities.length : 0,
-          consolidated_entity_count: normalized ? normalized.summary.total_entities : 0,
-          column_count: normalized ? normalized.summary.total_columns : 0,
-          relationship_count: normalized ? normalized.summary.total_relationships : 0,
+          source_table_count: normalized.entities.length,
+          consolidated_entity_count: normalized.summary.total_entities,
+          column_count: normalized.summary.total_columns,
+          relationship_count: normalized.summary.total_relationships,
           schema_json: result.responseBody,
           status: 'success',
           created_at: new Date().toISOString(),
@@ -385,6 +459,7 @@ function App() {
         setSelectedRunId(runId);
         loadHistory();
       } else if (result.status === 'error') {
+        setSubmissionResult(result);
         const runId = `run-${Date.now()}`;
         const newRecord: SchemaRunRecord = {
           id: runId,
@@ -394,7 +469,6 @@ function App() {
             hour: '2-digit',
             minute: '2-digit',
           })})`,
-          user_requirement: userRequirements.active_requirement || undefined,
           source_dataset_names: datasets.map((d) => d.dataset_name),
           source_table_count: 0,
           consolidated_entity_count: 0,
@@ -409,7 +483,7 @@ function App() {
         loadHistory();
       }
     },
-    [datasets, userRequirements.active_requirement, loadHistory, historyRuns]
+    [datasets, loadHistory, historyRuns]
   );
 
   const processedZipNames = new Set(
@@ -463,6 +537,9 @@ function App() {
           if (page !== 'schema_gen_visualisation') {
             setFocusedDiagramEntity(null);
           }
+          // Always clear run/topic filters on sidebar navigation so Collected Datasets shows all records.
+          setActiveCollectionRun(null);
+          setTopicFilterForDatasets('');
           setActivePage(page);
         }}
         schemaReady={Boolean(activeRawData)}
@@ -482,38 +559,16 @@ function App() {
           {/* Subpage 1: Data Generation Agent → Chat & History */}
           {activePage === 'data_gen_chat' && (
             <DataGenerationChatPage
-              onLatestMessageSubmitted={(info) => {
-                const dynamicTopic = deriveTopicFromMessage(info.text);
-                setActiveCollectionRun({
-                  runId: info.runId,
-                  topic: dynamicTopic,
-                  requestText: info.text,
-                  timestamp: info.timestamp,
-                });
-                setTopicFilterForDatasets(dynamicTopic);
-              }}
-              onSelectRequirementForSchema={(reqText) => {
-                setUserRequirements({
-                  messages: [
-                    ...userRequirements.messages,
-                    {
-                      id: `req-chat-${Date.now()}`,
-                      role: 'user',
-                      content: reqText,
-                      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-                    },
-                  ],
-                  active_requirement: reqText,
-                });
-                setActivePage('schema_gen_upload');
-              }}
               onNavigateToDatasets={(ctx) => {
                 if (typeof ctx === 'string') {
                   setTopicFilterForDatasets(ctx);
                   setActiveCollectionRun(null);
-                } else if (ctx) {
-                  setActiveCollectionRun(ctx);
-                  setTopicFilterForDatasets(ctx.topic || '');
+                } else if (ctx && ctx.runId) {
+                  setActiveCollectionRun({ ...ctx, topic: '' });
+                  setTopicFilterForDatasets('');
+                } else {
+                  setActiveCollectionRun(null);
+                  setTopicFilterForDatasets('');
                 }
                 setActivePage('data_gen_datasets');
               }}
@@ -550,8 +605,6 @@ function App() {
               onUpdateDataset={handleUpdateDataset}
               onToggleTableExclude={handleToggleTableExclude}
               onRemoveDataset={handleRemoveDataset}
-              userRequirements={userRequirements}
-              onRequirementsChange={setUserRequirements}
               onSubmissionStart={handleSubmissionStart}
               onSubmissionComplete={handleSubmissionComplete}
               submissionResult={submissionResult}
@@ -563,8 +616,8 @@ function App() {
           {activePage === 'schema_gen_visualisation' && (
             <SchemaVisualisationPage
               activeRawData={activeRawData}
-              activeRequirement={userRequirements.active_requirement}
               sourceDatasetNames={datasets.map((d) => d.dataset_name)}
+              uploadedDatasets={datasets}
               historyRuns={historyRuns}
               selectedRunId={selectedRunId}
               onSelectRunId={setSelectedRunId}
@@ -580,8 +633,8 @@ function App() {
           {activePage === 'schema_gen_explorer' && (
             <SchemaExplorerPage
               activeRawData={activeRawData}
-              activeRequirement={userRequirements.active_requirement}
               sourceDatasetNames={datasets.map((d) => d.dataset_name)}
+              uploadedDatasets={datasets}
               historyRuns={historyRuns}
               selectedRunId={selectedRunId}
               onSelectRunId={setSelectedRunId}

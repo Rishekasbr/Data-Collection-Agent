@@ -5,7 +5,6 @@ import {
   deleteConversation,
   fetchMessages,
   saveMessage,
-  fetchAllDatasetSources,
   type DataGenConversation,
   type DataGenMessage,
 } from '../utils/supabaseClient';
@@ -18,36 +17,26 @@ import {
   resolveWebhookUrl,
 } from '../config';
 import {
-  extractAgentResponseText,
-  formatCollectionSummary,
-  isRawWebhookJsonString,
-  type CollectionCounts,
-} from '../utils/responseExtractor';
-import {
   IconMessageSquare,
   IconSend,
   IconSparkles,
   IconTrash,
   IconClock,
   IconFolder,
-  IconLayers,
   IconWarning,
 } from './Icons';
+
+const CHAT_HISTORY_PREFIX = 'dc_chat_history:';
+const COLLECTION_DONE_IDS_KEY = 'dc_collection_finished_msg_ids';
+const ERROR_PREFIX = '⚠ **Data Collector Error:**';
 
 /**
  * Formats message text while preserving line breaks, whitespace, and bullet-points.
  * Safely parses inline markdown bold (**bold**) and inline code (`code`).
- * Sanitizes any raw JSON webhook payloads in assistant messages into clean summaries.
  */
-function renderFormattedMessage(text: string, isAssistant = false) {
+function renderFormattedMessage(text: string) {
   if (!text) return null;
-
-  let cleanedText = text;
-  if (isAssistant && isRawWebhookJsonString(text)) {
-    cleanedText = extractAgentResponseText(text);
-  }
-
-  const parts = cleanedText.split(/(\*\*[^*]+?\*\*|`[^`]+?`)/g);
+  const parts = text.split(/(\*\*[^*]+?\*\*|`[^`]+?`)/g);
   return parts.map((part, index) => {
     if (part.startsWith('**') && part.endsWith('**') && part.length >= 4) {
       return <strong key={index}>{part.slice(2, -2)}</strong>;
@@ -57,6 +46,255 @@ function renderFormattedMessage(text: string, isAssistant = false) {
     }
     return part;
   });
+}
+
+function readStoredHistory(convId: string): string | null {
+  try {
+    return localStorage.getItem(`${CHAT_HISTORY_PREFIX}${convId}`);
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredHistory(convId: string, history: string): void {
+  try {
+    localStorage.setItem(`${CHAT_HISTORY_PREFIX}${convId}`, history);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function removeStoredHistory(convId: string): void {
+  try {
+    localStorage.removeItem(`${CHAT_HISTORY_PREFIX}${convId}`);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function readCollectionDoneIds(): Set<string> {
+  try {
+    const raw = localStorage.getItem(COLLECTION_DONE_IDS_KEY);
+    if (!raw) return new Set();
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? new Set(arr.map(String)) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function addCollectionDoneId(msgId: string): void {
+  try {
+    const ids = readCollectionDoneIds();
+    ids.add(msgId);
+    localStorage.setItem(COLLECTION_DONE_IDS_KEY, JSON.stringify(Array.from(ids)));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function sanitizeHistoryText(text: string): string {
+  if (!text) return '';
+  return text
+    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[removed]')
+    .replace(
+      /(?:\+?\d{1,3}[\s.-]?)?(?:\(\d{2,5}\)[\s.-]?\d{3,5}[\s.-]?\d{3,5}|\d{3,5}[\s.-]\d{3,5}[\s.-]\d{2,5}|\d{3,5}[\s-]\d{4,5})|\+\d{7,15}\b|\b\d{10,15}\b/g,
+      '[removed]'
+    );
+}
+
+function buildHistoryFromMessages(msgs: DataGenMessage[], convId?: string): string {
+  const filtered = convId ? msgs.filter((m) => m.conversation_id === convId) : msgs;
+  const sorted = [...filtered].sort(
+    (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+  );
+  const lines: string[] = [];
+  for (const m of sorted) {
+    const content = (m.content || '').trim();
+    if (!content) continue;
+    if (m.role === 'user') {
+      lines.push(`User: ${sanitizeHistoryText(content)}`);
+    } else if (m.role === 'assistant') {
+      if (content.startsWith(ERROR_PREFIX) || content.startsWith('⚠')) continue;
+      lines.push(`Agent: ${sanitizeHistoryText(content)}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+function isConfirmationReply(text: string, priorMessages: DataGenMessage[], priorHistory = ''): boolean {
+  const hasPriorAgent =
+    priorMessages.some((m) => m.role === 'assistant' && !m.content.startsWith(ERROR_PREFIX) && !m.content.startsWith('⚠')) ||
+    /(?:^|\n)Agent:\s+/i.test(priorHistory);
+  if (!hasPriorAgent) return false;
+  return /^(?:yes|yeah|yep|yup|y|ok|okay|sure|confirm|confirmed|go ahead|proceed|start|do it|please do|collect)(?:[\s!.,]|$)/i.test(
+    text.trim()
+  );
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function extractPartsText(obj: Record<string, unknown>): string {
+  const content = obj.content;
+  if (!isPlainObject(content)) return '';
+  const parts = content.parts;
+  if (!Array.isArray(parts)) return '';
+  const texts = parts
+    .map((p) => (isPlainObject(p) && typeof p.text === 'string' ? p.text.trim() : ''))
+    .filter(Boolean);
+  return texts.join('\n\n');
+}
+
+function findFirstInJson<T>(
+  node: unknown,
+  matcher: (obj: Record<string, unknown>) => T | null,
+  depth = 0
+): T | null {
+  if (depth > 20 || node == null) return null;
+
+  if (typeof node === 'string') {
+    const trimmed = node.trim();
+    if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+      try {
+        return findFirstInJson(JSON.parse(trimmed), matcher, depth + 1);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const found = findFirstInJson(item, matcher, depth + 1);
+      if (found !== null) return found;
+    }
+    return null;
+  }
+
+  if (isPlainObject(node)) {
+    const matched = matcher(node);
+    if (matched !== null) return matched;
+    for (const value of Object.values(node)) {
+      const found = findFirstInJson(value, matcher, depth + 1);
+      if (found !== null) return found;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Unwraps workflow execution responses, including:
+ * - `{ success, executionId, result: { _responseData, items: [{ json }] }, status }`
+ * - `{ reply }`, `[{ reply }]`, `{ items: [{ json: { reply } }] }`, `{ items: [{ json: { _responseData: { reply } } }] }`
+ * - finished collection responses with `content.parts[0].text`
+ */
+function parseChatWebhookResponse(
+  responseBody: unknown
+): { kind: 'chat' | 'collection' | 'empty'; text: string } {
+  if (responseBody == null) return { kind: 'empty', text: '' };
+
+  let data: unknown = responseBody;
+  if (typeof data === 'string') {
+    const trimmed = data.trim();
+    if (!trimmed) return { kind: 'empty', text: '' };
+    if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+      try {
+        data = JSON.parse(trimmed);
+      } catch {
+        return { kind: 'chat', text: trimmed };
+      }
+    } else {
+      return { kind: 'chat', text: trimmed };
+    }
+  }
+
+  const dataObj = isPlainObject(data) ? data : null;
+  const resultObj = dataObj && isPlainObject(dataObj.result) ? dataObj.result : null;
+  const firstResultItem =
+    resultObj && Array.isArray(resultObj.items) && isPlainObject(resultObj.items[0])
+      ? resultObj.items[0]
+      : null;
+
+  const out = resultObj?._responseData ?? firstResultItem?.json ?? data;
+  const first = Array.isArray(out) ? out[0] : out;
+
+  if (typeof first === 'string') {
+    const trimmed = first.trim();
+    return trimmed ? { kind: 'chat', text: trimmed } : { kind: 'empty', text: '' };
+  }
+
+  if (isPlainObject(first)) {
+    const firstStatus = typeof first.status === 'string' ? first.status.trim().toLowerCase() : '';
+    const directReply = typeof first.reply === 'string' ? first.reply.trim() : '';
+    if (directReply) {
+      if (firstStatus === 'chat') {
+        return { kind: 'chat', text: directReply };
+      }
+      const isDone = firstStatus === 'ready' || firstStatus === 'done' || firstStatus === 'completed';
+      return { kind: isDone ? 'collection' : 'chat', text: directReply };
+    }
+
+    const directPartsText = extractPartsText(first);
+    if (directPartsText) {
+      return { kind: 'collection', text: directPartsText };
+    }
+  }
+
+  // Recursive fallback for nested shapes (e.g. items[0].json._responseData)
+  const nestedReply = findFirstInJson(data, (obj) => {
+    if (typeof obj.reply === 'string' && obj.reply.trim()) {
+      const status = typeof obj.status === 'string' ? obj.status.trim().toLowerCase() : '';
+      return { reply: obj.reply.trim(), status };
+    }
+    return null;
+  });
+
+  if (nestedReply) {
+    if (nestedReply.status === 'chat') {
+      return { kind: 'chat', text: nestedReply.reply };
+    }
+    const isDone =
+      nestedReply.status === 'ready' ||
+      nestedReply.status === 'done' ||
+      nestedReply.status === 'completed';
+    return { kind: isDone ? 'collection' : 'chat', text: nestedReply.reply };
+  }
+
+  const nestedPartsText = findFirstInJson(data, (obj) => {
+    const text = extractPartsText(obj);
+    return text || null;
+  });
+
+  if (nestedPartsText) {
+    return { kind: 'collection', text: nestedPartsText };
+  }
+
+  return { kind: 'empty', text: '' };
+}
+
+function formatHttpErrorDetail(status: number, rawBody: string, statusText: string): string {
+  const trimmed = (rawBody || '').trim();
+  if (status === 404) {
+    return 'HTTP 404: Data Collector webhook is not live. Publish/activate the workflow and retry.';
+  }
+  if (/<(?:!doctype|html|head|body|title|h1|h2|p|div)\b/i.test(trimmed)) {
+    return `HTTP ${status}${statusText ? ` ${statusText}` : ''}: Server returned an error page.`;
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    const msg = parsed?.message || parsed?.error || parsed?.detail;
+    if (typeof msg === 'string' && msg.trim()) {
+      return `HTTP ${status}: ${msg.trim()}`;
+    }
+  } catch {
+    // Plain text error body
+  }
+  const detail = trimmed.length > 240 ? `${trimmed.slice(0, 237)}...` : trimmed;
+  return `HTTP ${status}: ${detail || statusText || 'Request failed'}`;
 }
 
 import type { CollectionRunContext } from '../types';
@@ -207,26 +445,48 @@ const EXAMPLE_REQUESTS = [
   'Find finance datasets suitable for financial reporting and KPI analysis.',
 ];
 
+interface ConvLoadingState {
+  step: string;
+  isCollecting: boolean;
+  runId: string;
+  requestText: string;
+  startedAt: number;
+}
+
 export function DataGenerationChatPage({
-  onSelectRequirementForSchema,
+  onSelectRequirementForSchema: _onSelectRequirementForSchema,
   onNavigateToDatasets,
-  onNavigateToSchemaUpload,
+  onNavigateToSchemaUpload: _onNavigateToSchemaUpload,
   onLatestMessageSubmitted,
 }: DataGenerationChatPageProps) {
   const [conversations, setConversations] = useState<DataGenConversation[]>([]);
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
   const [messages, setMessages] = useState<DataGenMessage[]>([]);
   const [inputText, setInputText] = useState('');
-  const [isLoading, setIsLoading] = useState(false);
-  const [loadingStep, setLoadingStep] = useState('');
+  const [loadingByConv, setLoadingByConv] = useState<Record<string, ConvLoadingState>>({});
+  const [errorByConv, setErrorByConv] = useState<Record<string, string | null>>({});
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
-  const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [webhookMode, setWebhookMode] = useState<'production' | 'test'>('production');
-  const [activeRunId, setActiveRunId] = useState<string | null>(null);
-  const [activeRequestText, setActiveRequestText] = useState<string>('');
+  const [collectionDoneIds, setCollectionDoneIds] = useState<Set<string>>(() => readCollectionDoneIds());
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const historyByConvRef = useRef<Record<string, string>>({});
+  const sendingConvIdsRef = useRef<Set<string>>(new Set());
+  const activeConversationIdRef = useRef<string | null>(null);
+  const deletedConvIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    activeConversationIdRef.current = activeConversationId;
+  }, [activeConversationId]);
+
+  const currentLoading = activeConversationId ? loadingByConv[activeConversationId] : undefined;
+  const isLoading = Boolean(currentLoading);
+  const isCollectingRun = Boolean(currentLoading?.isCollecting);
+  const loadingStep = currentLoading?.step ?? '';
+  const activeRunId = currentLoading?.runId ?? null;
+  const activeRequestText = currentLoading?.requestText ?? '';
+  const errorBanner = activeConversationId ? (errorByConv[activeConversationId] ?? null) : null;
 
   const webhookUrl = webhookMode === 'production' ? DATA_COLLECTOR_WEBHOOK_URL : DATA_COLLECTOR_WEBHOOK_TEST_URL;
 
@@ -239,7 +499,8 @@ export function DataGenerationChatPage({
     try {
       const convs = await fetchConversations();
       setConversations(convs);
-      if (convs.length > 0 && !activeConversationId) {
+      if (convs.length > 0 && !activeConversationIdRef.current) {
+        activeConversationIdRef.current = convs[0].id;
         setActiveConversationId(convs[0].id);
       }
     } catch {
@@ -247,21 +508,47 @@ export function DataGenerationChatPage({
     }
   };
 
-  // Load messages when active conversation changes
+  // Load messages and restore conversation history when active conversation changes
   useEffect(() => {
     if (!activeConversationId) {
       setMessages([]);
       return;
     }
-    loadMessages(activeConversationId);
+    if (sendingConvIdsRef.current.has(activeConversationId)) {
+      // If we just created/submitted on this conv, check whether we already have its messages or should fetch
+      loadMessages(activeConversationId, true);
+      return;
+    }
+    loadMessages(activeConversationId, false);
   }, [activeConversationId]);
 
-  const loadMessages = async (convId: string) => {
-    try {
-      const msgs = await fetchMessages(convId);
-      setMessages(msgs);
-    } catch {
+  const loadMessages = async (convId: string, onlyIfEmpty: boolean) => {
+    if (!onlyIfEmpty && activeConversationIdRef.current === convId) {
       setMessages([]);
+    }
+    try {
+      const msgs = (await fetchMessages(convId))
+        .filter((m) => m.conversation_id === convId)
+        .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+
+      if (activeConversationIdRef.current === convId) {
+        setMessages((prev) => {
+          if (onlyIfEmpty && prev.some((m) => m.conversation_id === convId)) {
+            return prev;
+          }
+          return msgs;
+        });
+      }
+
+      const rebuilt = buildHistoryFromMessages(msgs, convId);
+      const saved = readStoredHistory(convId);
+      const resolvedHistory = saved !== null ? sanitizeHistoryText(saved) : rebuilt;
+      historyByConvRef.current[convId] = resolvedHistory;
+      writeStoredHistory(convId, resolvedHistory);
+    } catch {
+      if (activeConversationIdRef.current === convId && !onlyIfEmpty) {
+        setMessages([]);
+      }
     }
   };
 
@@ -270,18 +557,19 @@ export function DataGenerationChatPage({
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, isLoading]);
 
-  // Elapsed timer while submitting
+  // Elapsed timer while current conversation is loading
   useEffect(() => {
-    if (!isLoading) {
+    if (!currentLoading) {
       setElapsedSeconds(0);
       return;
     }
-    const start = Date.now();
-    const interval = window.setInterval(() => {
-      setElapsedSeconds(Math.floor((Date.now() - start) / 1000));
-    }, 1000);
+    const updateElapsed = () => {
+      setElapsedSeconds(Math.max(0, Math.floor((Date.now() - currentLoading.startedAt) / 1000)));
+    };
+    updateElapsed();
+    const interval = window.setInterval(updateElapsed, 1000);
     return () => clearInterval(interval);
-  }, [isLoading]);
+  }, [currentLoading]);
 
   // Handle New Chat
   const handleNewChat = useCallback(async () => {
@@ -292,11 +580,13 @@ export function DataGenerationChatPage({
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     };
+    historyByConvRef.current[newId] = '';
+    writeStoredHistory(newId, '');
     await saveConversation(newConv);
+    activeConversationIdRef.current = newId;
     setConversations((prev) => [newConv, ...prev]);
     setActiveConversationId(newId);
     setMessages([]);
-    setErrorBanner(null);
     setInputText('');
   }, []);
 
@@ -304,28 +594,68 @@ export function DataGenerationChatPage({
   const handleDeleteChat = useCallback(
     async (id: string, e: React.MouseEvent) => {
       e.stopPropagation();
+      deletedConvIdsRef.current.add(id);
+      delete historyByConvRef.current[id];
+      removeStoredHistory(id);
+      setLoadingByConv((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      setErrorByConv((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
       await deleteConversation(id);
       setConversations((prev) => prev.filter((c) => c.id !== id));
-      if (activeConversationId === id) {
+      if (activeConversationIdRef.current === id) {
         const remaining = conversations.filter((c) => c.id !== id);
         if (remaining.length > 0) {
+          activeConversationIdRef.current = remaining[0].id;
           setActiveConversationId(remaining[0].id);
         } else {
+          activeConversationIdRef.current = null;
           setActiveConversationId(null);
           setMessages([]);
         }
       }
     },
-    [activeConversationId, conversations]
+    [conversations]
   );
 
   // Send message to Data Collector Webhook
   const handleSendMessage = useCallback(async () => {
     const trimmed = inputText.trim();
-    if (!trimmed || isLoading) return;
+    if (!trimmed) return;
 
-    setErrorBanner(null);
-    let convId = activeConversationId;
+    let convId = activeConversationIdRef.current;
+    if (convId && sendingConvIdsRef.current.has(convId)) return;
+
+    const isFirstCreation = !convId;
+    let existingMsgs = convId ? messages.filter((m) => m.conversation_id === convId) : [];
+
+    let historyToSend = '';
+    if (convId) {
+      if (historyByConvRef.current[convId] !== undefined) {
+        historyToSend = sanitizeHistoryText(historyByConvRef.current[convId]);
+      } else {
+        const stored = readStoredHistory(convId);
+        if (stored !== null) {
+          historyToSend = sanitizeHistoryText(stored);
+        } else {
+          if (existingMsgs.length === 0) {
+            existingMsgs = (await fetchMessages(convId)).filter((m) => m.conversation_id === convId);
+          }
+          historyToSend = buildHistoryFromMessages(existingMsgs, convId);
+        }
+        historyByConvRef.current[convId] = historyToSend;
+      }
+    }
+
+    const isConfirmingCollection = isConfirmationReply(trimmed, existingMsgs, historyToSend);
 
     // Create conversation if none exists
     if (!convId) {
@@ -337,10 +667,16 @@ export function DataGenerationChatPage({
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
       };
+      historyToSend = '';
+      historyByConvRef.current[convId] = '';
+      writeStoredHistory(convId, '');
+      sendingConvIdsRef.current.add(convId);
+      activeConversationIdRef.current = convId;
       await saveConversation(newConv);
       setConversations((prev) => [newConv, ...prev]);
       setActiveConversationId(convId);
     } else {
+      sendingConvIdsRef.current.add(convId);
       // Update title if first message
       const curr = conversations.find((c) => c.id === convId);
       if (curr && curr.title === 'New Dataset Request') {
@@ -351,268 +687,195 @@ export function DataGenerationChatPage({
       }
     }
 
+    const targetConvId = convId;
+    setErrorByConv((prev) => ({ ...prev, [targetConvId]: null }));
+
     const requestId = `req-${Date.now()}`;
     const userMsg: DataGenMessage = {
       id: `msg-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
-      conversation_id: convId,
+      conversation_id: targetConvId,
       role: 'user',
       content: trimmed,
       request_id: requestId,
       created_at: new Date().toISOString(),
     };
 
-    // Save and render user message
+    // Save and render user message in its own conversation
     await saveMessage(userMsg);
     onLatestMessageSubmitted?.({ text: trimmed, runId: requestId, timestamp: userMsg.created_at });
-    setMessages((prev) => [...prev, userMsg]);
+    if (activeConversationIdRef.current === targetConvId) {
+      setMessages((prev) => (isFirstCreation ? [userMsg] : [...prev.filter((m) => m.conversation_id === targetConvId), userMsg]));
+    }
     setInputText('');
-    setIsLoading(true);
-    setActiveRunId(requestId);
-    setActiveRequestText(trimmed);
-    setLoadingStep('Dispatching query to Data Collector workflow…');
+    setLoadingByConv((prev) => ({
+      ...prev,
+      [targetConvId]: {
+        step: isConfirmingCollection ? 'Collecting datasets...' : 'Typing...',
+        isCollecting: isConfirmingCollection,
+        runId: requestId,
+        requestText: trimmed,
+        startedAt: Date.now(),
+      },
+    }));
 
-    const derivedTopic = deriveTopicFromMessage(trimmed);
     const requestPayload = {
       message: trimmed,
-      query: trimmed,
-      topic: derivedTopic,
-      request_topic: derivedTopic,
-      request_id: requestId,
-      collection_run_id: requestId,
-      timestamp: new Date().toISOString(),
+      history: historyToSend,
     };
 
-    const primaryUrl = webhookUrl;
-    const alternateUrl =
-      webhookMode === 'production'
-        ? DATA_COLLECTOR_WEBHOOK_TEST_URL
-        : DATA_COLLECTOR_WEBHOOK_URL;
+    const resolvedEndpoint = resolveWebhookUrl(webhookUrl) || webhookUrl;
+    const endpointsToTry = [resolvedEndpoint, webhookUrl].filter((u, i, arr) => Boolean(u) && arr.indexOf(u) === i);
 
-    // Ordered list of resolved endpoints to attempt
-    const endpointsToTry = [
-      resolveWebhookUrl(primaryUrl),
-      resolveWebhookUrl(alternateUrl),
-      primaryUrl,
-      alternateUrl,
-    ].filter((u, i, arr) => Boolean(u) && arr.indexOf(u) === i);
-
+    // Collections can take several minutes; keep a generous timeout (>= 15 minutes)
+    const requestTimeoutMs = Math.max(WEBHOOK_TIMEOUT_MS, 900000);
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), WEBHOOK_TIMEOUT_MS);
-
-    // Dynamic progress feedback for long-running multi-platform searches
-    const progressSteps = [
-      { afterMs: 0, text: 'Dispatching query to Data Collector workflow…' },
-      { afterMs: 5000, text: 'Searching Kaggle, Hugging Face, GitHub & Zenodo repositories…' },
-      { afterMs: 25000, text: 'Fetching dataset metadata, direct download URLs & files…' },
-      { afterMs: 55000, text: 'Aggregating repository records across all 4 platforms…' },
-      { afterMs: 90000, text: 'Registering dataset records in Supabase (collection_run_id active)…' },
-      { afterMs: 140000, text: 'Executing deep search across public repositories (timeout: 15m)…' },
-    ];
-
-    const startTime = Date.now();
-    const progressTimer = setInterval(() => {
-      const elapsed = Date.now() - startTime;
-      for (let i = progressSteps.length - 1; i >= 0; i--) {
-        if (elapsed >= progressSteps[i].afterMs) {
-          setLoadingStep(progressSteps[i].text);
-          break;
-        }
-      }
-    }, 3000);
+    const timeoutId = setTimeout(() => controller.abort(), requestTimeoutMs);
 
     let responseBody: unknown = null;
     let executedSuccessfully = false;
     let lastFailureDetail = '';
-    let usedEndpoint = '';
 
     try {
-      endpointLoop: for (let eIdx = 0; eIdx < endpointsToTry.length; eIdx++) {
-        const endpoint = endpointsToTry[eIdx];
-        usedEndpoint = endpoint;
-        const isFallback = eIdx > 0;
-        if (isFallback) {
-          setLoadingStep('Retrying with active alternate workflow endpoint…');
-        }
+      for (const endpoint of endpointsToTry) {
+        if (controller.signal.aborted) break;
+        const bodyJson = JSON.stringify(requestPayload);
+        console.log('[DataCollectorWebhook] Request:', {
+          url: endpoint,
+          targetUrl: webhookUrl,
+          mode: webhookMode,
+          body: requestPayload,
+        });
+        try {
+          const res = await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: bodyJson,
+            signal: controller.signal,
+          });
 
-        // Retry transient failures up to 2 attempts per endpoint
-        for (let attempt = 1; attempt <= 2; attempt++) {
-          if (controller.signal.aborted) break endpointLoop;
-
-          try {
-            const res = await fetch(endpoint, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(requestPayload),
-              signal: controller.signal,
-            });
-
-            if (res.ok) {
-              const rawText = await res.text();
-              try {
-                responseBody = JSON.parse(rawText);
-              } catch {
-                responseBody = rawText;
-              }
-              executedSuccessfully = true;
-              break endpointLoop;
-            }
-
-            const errText = await res.text();
-            lastFailureDetail = `HTTP ${res.status}: ${errText || res.statusText}`;
-
-            // If 404 (webhook inactive or not found), don't retry same URL, try next endpoint
-            if (res.status === 404) {
+          const rawText = await res.text();
+          console.log('[DataCollectorWebhook] Response:', {
+            url: endpoint,
+            status: res.status,
+            ok: res.ok,
+            rawText,
+          });
+          if (res.ok) {
+            if (!rawText.trim()) {
+              lastFailureDetail = 'The workflow returned an empty response.';
+              executedSuccessfully = false;
               break;
             }
-
-            // If 502/503/504 transient error, wait 2s and retry
-            if ([502, 503, 504].includes(res.status) && attempt === 1) {
-              setLoadingStep(`Server transient error (${res.status}). Retrying in 2 seconds…`);
-              await new Promise((r) => setTimeout(r, 2000));
-              continue;
+            try {
+              responseBody = JSON.parse(rawText);
+            } catch {
+              responseBody = rawText;
             }
-
+            executedSuccessfully = true;
             break;
-          } catch (networkErr: unknown) {
-            if (networkErr instanceof DOMException && networkErr.name === 'AbortError') {
-              throw networkErr;
-            }
-            const netMsg = networkErr instanceof Error ? networkErr.message : String(networkErr);
-            lastFailureDetail = `Connection error (${netMsg}) on ${endpoint}`;
-            if (attempt === 1) {
-              await new Promise((r) => setTimeout(r, 1500));
-              continue;
-            }
           }
+
+          lastFailureDetail = formatHttpErrorDetail(res.status, rawText, res.statusText);
+          // Do not fall back on HTTP error from an active proxy/endpoint
+          break;
+        } catch (networkErr: unknown) {
+          console.error('[DataCollectorWebhook] Fetch error:', {
+            url: endpoint,
+            error: networkErr,
+          });
+          if (networkErr instanceof DOMException && networkErr.name === 'AbortError') {
+            lastFailureDetail = `Request timed out after ${Math.round(requestTimeoutMs / 60000)} minutes.`;
+            break;
+          }
+          const netMsg = networkErr instanceof Error ? networkErr.message : String(networkErr);
+          lastFailureDetail = `Connection error: ${netMsg}`;
         }
       }
     } finally {
-      clearInterval(progressTimer);
       clearTimeout(timeoutId);
     }
 
     try {
-      // Dynamic verification: check actual dataset records in Supabase across all 4 tables
-      let verifiedCounts: CollectionCounts | null = null;
-      try {
-        let check = await fetchAllDatasetSources(derivedTopic);
-        let totalFound =
-          check.kaggle.length + check.huggingface.length + check.github.length + check.zenodo.length;
-
-        // If topic-specific query found no rows, query the full database repository
-        if (totalFound === 0) {
-          const allCheck = await fetchAllDatasetSources();
-          const allTotal =
-            allCheck.kaggle.length +
-            allCheck.huggingface.length +
-            allCheck.github.length +
-            allCheck.zenodo.length;
-          if (allTotal > 0) {
-            check = allCheck;
-            totalFound = allTotal;
-          }
-        }
-
-        verifiedCounts = {
-          kaggle: check.kaggle.length,
-          huggingface: check.huggingface.length,
-          github: check.github.length,
-          zenodo: check.zenodo.length,
-          total: totalFound,
-          hasPlatformCounts: true,
-        };
-
-        if (check.error && totalFound === 0) {
-          verifiedCounts.platformErrors = {
-            kaggle: check.error,
-            huggingface: check.error,
-            github: check.error,
-            zenodo: check.error,
-          };
-        }
-      } catch (dbErr: unknown) {
-        const errDetail = dbErr instanceof Error ? dbErr.message : String(dbErr);
-        verifiedCounts = {
-          kaggle: 0,
-          huggingface: 0,
-          github: 0,
-          zenodo: 0,
-          total: 0,
-          hasPlatformCounts: true,
-          platformErrors: {
-            kaggle: errDetail,
-            huggingface: errDetail,
-            github: errDetail,
-            zenodo: errDetail,
-          },
-        };
-      }
+      if (deletedConvIdsRef.current.has(targetConvId)) return;
 
       if (executedSuccessfully) {
-        let assistantText = extractAgentResponseText(responseBody, verifiedCounts);
-        if (!assistantText || !assistantText.trim()) {
-          assistantText = verifiedCounts
-            ? formatCollectionSummary(verifiedCounts)
-            : formatCollectionSummary({
-              kaggle: 0,
-              huggingface: 0,
-              github: 0,
-              zenodo: 0,
-              total: 0,
-              hasPlatformCounts: true,
+        const parsed = parseChatWebhookResponse(responseBody);
+
+        if (parsed.kind === 'empty' || !parsed.text.trim()) {
+          const emptyErr = 'The workflow returned an empty response.';
+          setErrorByConv((prev) => ({ ...prev, [targetConvId]: emptyErr }));
+          const errAgentMsg: DataGenMessage = {
+            id: `msg-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+            conversation_id: targetConvId,
+            role: 'assistant',
+            content: `${ERROR_PREFIX} ${emptyErr}`,
+            request_id: requestId,
+            created_at: new Date().toISOString(),
+          };
+          await saveMessage(errAgentMsg);
+          if (activeConversationIdRef.current === targetConvId) {
+            setMessages((prev) => [...prev.filter((m) => m.conversation_id === targetConvId), errAgentMsg]);
+          }
+        } else {
+          const agentMsgId = `msg-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+          const agentMsg: DataGenMessage = {
+            id: agentMsgId,
+            conversation_id: targetConvId,
+            role: 'assistant',
+            content: parsed.text,
+            request_id: requestId,
+            created_at: new Date().toISOString(),
+          };
+
+          if (parsed.kind === 'collection') {
+            addCollectionDoneId(agentMsgId);
+            setCollectionDoneIds((prev) => {
+              const next = new Set(prev);
+              next.add(agentMsgId);
+              return next;
             });
+          }
+
+          await saveMessage(agentMsg);
+          if (activeConversationIdRef.current === targetConvId) {
+            setMessages((prev) => [...prev.filter((m) => m.conversation_id === targetConvId), agentMsg]);
+          }
+
+          const turnText = `User: ${sanitizeHistoryText(trimmed)}\nAgent: ${sanitizeHistoryText(parsed.text)}`;
+          const nextHistory = historyToSend ? `${historyToSend}\n${turnText}` : turnText;
+          historyByConvRef.current[targetConvId] = nextHistory;
+          writeStoredHistory(targetConvId, nextHistory);
         }
-
-        const agentMsg: DataGenMessage = {
-          id: `msg-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
-          conversation_id: convId,
-          role: 'assistant',
-          content: assistantText,
-          request_id: requestId,
-          created_at: new Date().toISOString(),
-        };
-
-        await saveMessage(agentMsg);
-        setMessages((prev) => [...prev, agentMsg]);
-      } else if (verifiedCounts && verifiedCounts.total > 0) {
-        // Webhook response timed out or dropped, but Supabase verified dataset collection completed!
-        const assistantText = formatCollectionSummary(verifiedCounts);
-        const agentMsg: DataGenMessage = {
-          id: `msg-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
-          conversation_id: convId,
-          role: 'assistant',
-          content: assistantText,
-          request_id: requestId,
-          created_at: new Date().toISOString(),
-        };
-
-        await saveMessage(agentMsg);
-        setMessages((prev) => [...prev, agentMsg]);
       } else {
-        // Definite failure
-        const failureMsg = lastFailureDetail || 'Could not connect to any active workflow endpoint';
-        setErrorBanner(`Workflow Execution Failed: ${failureMsg}`);
+        const failureMsg = lastFailureDetail || 'Could not reach the workflow webhook.';
+        setErrorByConv((prev) => ({ ...prev, [targetConvId]: failureMsg }));
 
         const errAgentMsg: DataGenMessage = {
           id: `msg-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
-          conversation_id: convId,
+          conversation_id: targetConvId,
           role: 'assistant',
-          content: `⚠ **Data Collector Error:** ${failureMsg}\n\n* **Active Endpoint Tried:** \`${usedEndpoint}\`\n* **Maximum Timeout:** ${WEBHOOK_TIMEOUT_MS / 1000}s\n* **Troubleshooting:** Ensure the Data Collector workflow is active in your agent builder, or toggle to the active Test webhook endpoint using the header toggle.`,
+          content: `${ERROR_PREFIX} ${failureMsg}`,
           request_id: requestId,
           created_at: new Date().toISOString(),
         };
         await saveMessage(errAgentMsg);
-        setMessages((prev) => [...prev, errAgentMsg]);
+        if (activeConversationIdRef.current === targetConvId) {
+          setMessages((prev) => [...prev.filter((m) => m.conversation_id === targetConvId), errAgentMsg]);
+        }
       }
     } catch (postProcessErr: unknown) {
       const errMsg = postProcessErr instanceof Error ? postProcessErr.message : String(postProcessErr);
-      setErrorBanner(`Execution Error: ${errMsg}`);
+      setErrorByConv((prev) => ({ ...prev, [targetConvId]: `Execution Error: ${errMsg}` }));
     } finally {
-      setIsLoading(false);
-      setLoadingStep('');
-      setActiveRunId(null);
+      sendingConvIdsRef.current.delete(targetConvId);
+      setLoadingByConv((prev) => {
+        if (!(targetConvId in prev)) return prev;
+        const next = { ...prev };
+        delete next[targetConvId];
+        return next;
+      });
     }
-  }, [inputText, isLoading, activeConversationId, conversations, webhookUrl]);
+  }, [inputText, conversations, messages, webhookUrl, onLatestMessageSubmitted]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -759,44 +1022,12 @@ export function DataGenerationChatPage({
                     </div>
 
                     <div className="datagen-message-content">
-                      {renderFormattedMessage(m.content, !isUser)}
+                      {renderFormattedMessage(m.content)}
                     </div>
 
-                    {/* Quick action buttons for user requests or agent responses */}
-                    <div className="datagen-message-actions">
-                      {isUser ? (
-                        <>
-                          <button
-                            type="button"
-                            className="btn btn--secondary btn--xs"
-                            onClick={() => {
-                              const dynamicTopic = deriveTopicFromMessage(m.content) || currentConv?.title || '';
-                              onNavigateToDatasets?.({
-                                runId: m.request_id || '',
-                                topic: dynamicTopic,
-                                requestText: m.content,
-                                timestamp: m.created_at,
-                              });
-                            }}
-                            title="Open Collected Datasets tab to view datasets and download links for this message"
-                          >
-                            <IconFolder size={12} />
-                            View Datasets for this Run ➔
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn--secondary btn--xs"
-                            onClick={() => {
-                              onSelectRequirementForSchema?.(m.content);
-                              onNavigateToSchemaUpload?.();
-                            }}
-                            title="Forward this request as the business requirement for Schema Generation"
-                          >
-                            <IconLayers size={12} />
-                            Use as Schema Requirement ➔
-                          </button>
-                        </>
-                      ) : (
+                    {/* Show "View Datasets for this Run" ONLY after a finished collection */}
+                    {!isUser && collectionDoneIds.has(m.id) && (
+                      <div className="datagen-message-actions">
                         <button
                           type="button"
                           className="btn btn--secondary btn--xs"
@@ -817,8 +1048,8 @@ export function DataGenerationChatPage({
                           <IconFolder size={12} />
                           View Datasets for this Run ➔
                         </button>
-                      )}
-                    </div>
+                      </div>
+                    )}
                   </div>
                 </div>
               );
@@ -832,30 +1063,34 @@ export function DataGenerationChatPage({
                 <div className="datagen-spinner-row">
                   <span className="progress-message__spinner" />
                   <span className="datagen-loading-step">{loadingStep}</span>
-                  <span className="datagen-loading-timer">({elapsedSeconds}s)</span>
+                  {isCollectingRun && <span className="datagen-loading-timer">({elapsedSeconds}s)</span>}
                 </div>
-                <div className="datagen-loading-sub">
-                  Running multi-source search on Hugging Face, Kaggle, GitHub &amp; Zenodo...
-                </div>
-                <div style={{ marginTop: 10 }}>
-                  <button
-                    type="button"
-                    className="btn btn--secondary btn--xs"
-                    onClick={() => {
-                      const dynamicTopic = deriveTopicFromMessage(activeRequestText) || currentConv?.title || '';
-                      onNavigateToDatasets?.({
-                        runId: activeRunId || '',
-                        topic: dynamicTopic,
-                        requestText: activeRequestText,
-                        timestamp: new Date().toISOString(),
-                      });
-                    }}
-                    title="Switch to Collected Datasets tab to watch records stream in live from Supabase"
-                  >
-                    <IconFolder size={12} />
-                    Watch Datasets Live in Supabase ➔
-                  </button>
-                </div>
+                {isCollectingRun && (
+                  <>
+                    <div className="datagen-loading-sub">
+                      Running multi-source search on Hugging Face, Kaggle, GitHub &amp; Zenodo. This can take several minutes...
+                    </div>
+                    <div style={{ marginTop: 10 }}>
+                      <button
+                        type="button"
+                        className="btn btn--secondary btn--xs"
+                        onClick={() => {
+                          const dynamicTopic = deriveTopicFromMessage(activeRequestText) || currentConv?.title || '';
+                          onNavigateToDatasets?.({
+                            runId: activeRunId || '',
+                            topic: dynamicTopic,
+                            requestText: activeRequestText,
+                            timestamp: new Date().toISOString(),
+                          });
+                        }}
+                        title="Switch to Collected Datasets tab to watch records stream in live from Supabase"
+                      >
+                        <IconFolder size={12} />
+                        Watch Datasets Live in Supabase ➔
+                      </button>
+                    </div>
+                  </>
+                )}
               </div>
             </div>
           )}
@@ -892,7 +1127,7 @@ export function DataGenerationChatPage({
                 {isLoading ? (
                   <>
                     <span className="progress-message__spinner" />
-                    Searching…
+                    {isCollectingRun ? 'Collecting…' : 'Sending…'}
                   </>
                 ) : (
                   <>

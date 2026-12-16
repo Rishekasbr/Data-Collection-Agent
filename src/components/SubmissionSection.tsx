@@ -1,5 +1,5 @@
 import { useState, useCallback, useMemo, useEffect } from 'react';
-import type { DatasetInfo, SubmissionPayload, SubmissionResult, UserRequirements } from '../types';
+import type { DatasetInfo, SubmissionPayload, SubmissionResult } from '../types';
 import { buildPayload, validatePayload } from '../utils/payloadBuilder';
 import { submitPayload } from '../utils/webhookClient';
 import { WEBHOOK_URL, WEBHOOK_TEST_URL, WEBHOOK_TIMEOUT_MS, resolveWebhookUrl } from '../config';
@@ -7,7 +7,6 @@ import { IconSend, IconEye, IconCode, IconX, IconWarning, IconCheck, IconRefresh
 
 interface SubmissionSectionProps {
   datasets: DatasetInfo[];
-  userRequirements: UserRequirements;
   onSubmissionStart?: () => void;
   onSubmissionComplete?: (result: SubmissionResult) => void;
 }
@@ -16,7 +15,6 @@ type WebhookMode = 'test' | 'production';
 
 export function SubmissionSection({
   datasets,
-  userRequirements,
   onSubmissionStart,
   onSubmissionComplete,
 }: SubmissionSectionProps) {
@@ -52,8 +50,8 @@ export function SubmissionSection({
   const hasWebhookUrl = webhookUrl.trim() !== '';
 
   const payload: SubmissionPayload = useMemo(
-    () => buildPayload(datasets, userRequirements),
-    [datasets, userRequirements]
+    () => buildPayload(datasets),
+    [datasets]
   );
   const validationErrors = useMemo(() => validatePayload(payload), [payload]);
   const isValid = validationErrors.length === 0;
@@ -219,41 +217,6 @@ export function SubmissionSection({
         </div>
       )}
 
-      {/* Active Schema Requirement Preview */}
-      <div className="submission-requirement-preview" style={{ marginTop: 16 }}>
-        <div className="submission-requirement-preview__header">
-          <span className="submission-requirement-preview__label">
-            Schema Requirement Guidance:
-          </span>
-          {userRequirements.active_requirement?.trim() ? (
-            <span className="dataset-card__badge badge--success" style={{ fontSize: 11, padding: '2px 8px' }}>
-              <IconCheck size={10} style={{ display: 'inline', marginRight: 4 }} />
-              Custom Requirement Active
-            </span>
-          ) : (
-            <span className="dataset-card__badge badge--neutral" style={{ fontSize: 11, padding: '2px 8px' }}>
-              Default Consolidation (No Custom Prompt)
-            </span>
-          )}
-        </div>
-        <div className="submission-requirement-preview__text">
-          {userRequirements.active_requirement?.trim() ? (
-            <>
-              <div style={{ color: 'var(--color-primary)', fontWeight: 600, fontSize: 13 }}>
-                &ldquo;{userRequirements.active_requirement}&rdquo;
-              </div>
-              <div style={{ fontSize: 11, color: '#718096', marginTop: 4 }}>
-                Transmitted via <code>payload.user_requirement</code> to guide entity consolidation in the Schema Generation workflow.
-              </div>
-            </>
-          ) : (
-            <div style={{ color: '#718096', fontStyle: 'italic', fontSize: 12 }}>
-              No custom requirement selected above. The workflow will apply default heuristics to cluster tables and infer entity relationships.
-            </div>
-          )}
-        </div>
-      </div>
-
       {/* Actions */}
       <div className="btn-group" style={{ marginTop: 16 }}>
         <button
@@ -300,11 +263,6 @@ export function SubmissionSection({
           <div className="result-box__detail">
             HTTP {result.httpStatus} · Submitted {payload.summary.dataset_count} dataset(s) ({payload.summary.total_table_count} table(s)) at {result.submittedAt}
           </div>
-          {payload.user_requirements.active_requirement && (
-            <div className="result-box__detail" style={{ color: 'var(--color-primary)', fontWeight: 500 }}>
-              Guidance Used: &ldquo;{payload.user_requirements.active_requirement}&rdquo;
-            </div>
-          )}
           {result.executionId && (
             <div className="result-box__detail">
               Execution ID: <code>{result.executionId}</code>

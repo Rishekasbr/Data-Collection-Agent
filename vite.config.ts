@@ -11,6 +11,24 @@ export default defineConfig(({ mode }) => {
   const parsedMaxCells = Number.parseInt((env.GROQ_MAX_CELLS_PER_RUN || '').trim(), 10);
   const groqMaxCells = Number.isInteger(parsedMaxCells) && parsedMaxCells > 0 ? parsedMaxCells : 5000;
 
+  const proxy = {
+    '/api-agents': {
+      target: 'https://api.agents.snsihub.ai',
+      changeOrigin: true,
+      secure: true,
+      rewrite: (path: string) => path.replace(/^\/api-agents/, ''),
+      timeout: config.webhookTimeoutMs,
+      proxyTimeout: config.webhookTimeoutMs,
+    },
+    '/groq': {
+      target: 'https://api.groq.com',
+      changeOrigin: true,
+      secure: true,
+      rewrite: (path: string) => path.replace(/^\/groq/, '/openai/v1'),
+      headers: groqApiKey ? { Authorization: `Bearer ${groqApiKey}` } : undefined,
+    },
+  };
+
   return {
     plugins: [react()],
     define: {
@@ -22,23 +40,11 @@ export default defineConfig(({ mode }) => {
     },
     server: {
       strictPort: true,
-      proxy: {
-        '/api-agents': {
-          target: 'https://api.agents.snsihub.ai',
-          changeOrigin: true,
-          secure: true,
-          rewrite: (path) => path.replace(/^\/api-agents/, ''),
-          timeout: config.webhookTimeoutMs,
-          proxyTimeout: config.webhookTimeoutMs,
-        },
-        '/groq': {
-          target: 'https://api.groq.com',
-          changeOrigin: true,
-          secure: true,
-          rewrite: (path) => path.replace(/^\/groq/, '/openai/v1'),
-          headers: groqApiKey ? { Authorization: `Bearer ${groqApiKey}` } : undefined,
-        },
-      },
+      proxy,
+    },
+    preview: {
+      strictPort: true,
+      proxy,
     },
   };
 })

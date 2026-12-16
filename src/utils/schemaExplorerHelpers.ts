@@ -289,13 +289,14 @@ export function analyzeSchemaLinks(
   schema: ConsolidatedSchema,
   options: { showWeakLinks: boolean; showSameNameLinks: boolean }
 ): AnalyzedExplorerLinks {
+  const isDifferentDomain = schema.domain_mode === 'different';
   const mapped = schema.relationships.filter((r) => r.is_mapped_to_entities);
 
   const strongSchemaLinks: ExplorerLink[] = [];
   const weakSchemaLinks: ExplorerLink[] = [];
 
   for (const rel of mapped) {
-    const isWeak = isWeakAutoRelationship(rel, schema.entities);
+    const isWeak = isDifferentDomain ? false : isWeakAutoRelationship(rel, schema.entities);
     const { tier, tierLabel } = mapRelationshipTier(rel.status);
     const item: ExplorerLink = {
       id: rel.id,
@@ -314,7 +315,7 @@ export function analyzeSchemaLinks(
     else strongSchemaLinks.push(item);
   }
 
-  const allSameNameLinks = computeSameNameLinks(schema.entities);
+  const allSameNameLinks = isDifferentDomain ? [] : computeSameNameLinks(schema.entities);
 
   const activeSchemaLinks = options.showWeakLinks
     ? [...strongSchemaLinks, ...weakSchemaLinks]

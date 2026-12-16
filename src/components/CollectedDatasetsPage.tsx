@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   fetchAllDatasetSources,
   isSupabaseConfigured,
@@ -331,7 +331,7 @@ export function CollectedDatasetsPage({
   const [activeTab, setActiveTab] = useState<PlatformTab>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [topicFilter, setTopicFilter] = useState(initialTopicFilter);
-  const [isLoading, setIsLoading] = useState(false);
+  const [isLoading, setIsLoading] = useState(true);
   const [isLivePolling, setIsLivePolling] = useState(true);
   const [isSyncing, setIsSyncing] = useState(false);
   const [, setLastSyncedTime] = useState<Date | null>(null);
@@ -340,9 +340,7 @@ export function CollectedDatasetsPage({
   const [anonKeyInput, setAnonKeyInput] = useState('');
   const [showKeyInput, setShowKeyInput] = useState(false);
   const [downloadNotice, setDownloadNotice] = useState<DownloadNoticeState | null>(null);
-  const activeRunTopic = activeRunContext?.topic;
-  const activeRunId = activeRunContext?.runId;
-  const hasActiveRunContext = Boolean(activeRunContext);
+  const activeRunId = activeRunContext?.runId?.trim() || '';
 
   const [datasetsByPlatform, setDatasetsByPlatform] = useState<{
     kaggle: DatasetSourceRow[];
@@ -356,15 +354,26 @@ export function CollectedDatasetsPage({
     zenodo: [],
   });
 
-  // Track initial load state to prevent jarring spinners during subsequent polling ticks
-  const isInitialLoadRef = useRef(true);
-
-  // Sync initial topic filter if changed externally
+  // Sync topic filter when parent clears or updates it
   useEffect(() => {
-    if (initialTopicFilter) {
-      setTopicFilter(initialTopicFilter);
-    }
+    setTopicFilter(initialTopicFilter || '');
   }, [initialTopicFilter]);
+
+  // Reset tab/topic filters when switching between run view and all-datasets view
+  useEffect(() => {
+    setActiveTab('all');
+    if (activeRunId) {
+      setTopicFilter('');
+    }
+  }, [activeRunId]);
+
+  const handleClearRunFilter = useCallback(() => {
+    setTopicFilter('');
+    setSearchQuery('');
+    setActiveTab('all');
+    onClearRunContext?.();
+    onClearTopicFilter?.();
+  }, [onClearRunContext, onClearTopicFilter]);
 
   /**
    * Main data fetcher. When silent=true, performs background polling
@@ -379,7 +388,7 @@ export function CollectedDatasetsPage({
       setError(null);
 
       try {
-        const res = await fetchAllDatasetSources(activeRunTopic, activeRunId);
+        const res = await fetchAllDatasetSources(undefined, activeRunId || undefined);
 
         setDatasetsByPlatform({
           kaggle: res.kaggle,
@@ -403,13 +412,12 @@ export function CollectedDatasetsPage({
           setIsLoading(false);
         }
         setIsSyncing(false);
-        isInitialLoadRef.current = false;
       }
     },
-    [activeRunTopic, activeRunId]
+    [activeRunId]
   );
 
-  // Initial fetch on mount
+  // Initial fetch & re-fetch when activeRunId changes
   useEffect(() => {
     loadData(false);
   }, [loadData]);
@@ -425,7 +433,7 @@ export function CollectedDatasetsPage({
     return () => clearInterval(timer);
   }, [isLivePolling, loadData]);
 
-  // Combine and filter by active platform tab, optional topic filter & search query
+  // Combine and filter by active platform tab, run ID, optional topic filter & search query
   const displayedDatasets = useMemo(() => {
     let list: (DatasetSourceRow & { detectedPlatform: string })[] = [];
 
@@ -462,13 +470,8 @@ export function CollectedDatasetsPage({
       );
     }
 
-    // Optional topic filtering (UI filter only, does not hide records from main repository)
-    if (hasActiveRunContext) {
-      const activeTopic = activeRunTopic?.toLowerCase() || '';
-      list = list.filter((d) => {
-        if (d.collection_run_id) return d.collection_run_id === activeRunId;
-        return Boolean(activeTopic && d.request_topic?.toLowerCase().includes(activeTopic));
-      });
+    if (activeRunId) {
+      list = list.filter((d) => String(d.collection_run_id || '').trim() === activeRunId);
     }
 
     if (topicFilter.trim()) {
@@ -482,6 +485,7 @@ export function CollectedDatasetsPage({
         (d) =>
           d.dataset_name?.toLowerCase().includes(q) ||
           d.file_name?.toLowerCase().includes(q) ||
+          d.detectedPlatform?.toLowerCase().includes(q) ||
           d.request_topic?.toLowerCase().includes(q) ||
           d.source_url?.toLowerCase().includes(q) ||
           (d.collection_run_id && String(d.collection_run_id).toLowerCase().includes(q))
@@ -501,7 +505,7 @@ export function CollectedDatasetsPage({
     });
 
     return list;
-  }, [activeTab, datasetsByPlatform, topicFilter, searchQuery, hasActiveRunContext, activeRunTopic, activeRunId]);
+  }, [activeTab, datasetsByPlatform, topicFilter, searchQuery, activeRunId]);
 
   // Unique request topics found across all datasets
   const allTopics = useMemo(() => {
@@ -768,6 +772,37 @@ export function CollectedDatasetsPage({
         </div>
       )}
 
+      {/* ─── Active Run Filter Indicator ─── */}
+      {activeRunId && (
+        <div
+          className="info-banner info-banner--info"
+          style={{
+            marginBottom: 14,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: 10,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <IconFilter size={15} />
+            <span>
+              Showing results for run <code>{activeRunId}</code> ({totalCount}{' '}
+              {totalCount === 1 ? 'record' : 'records'})
+            </span>
+          </div>
+          <button
+            type="button"
+            className="btn btn--secondary btn--xs"
+            onClick={handleClearRunFilter}
+            id="btn-view-all-datasets"
+          >
+            View All Datasets
+          </button>
+        </div>
+      )}
+
       {/* ─── Filters Bar ─── */}
       <div className="datasets-filter-bar">
         {/* Search */}
@@ -853,7 +888,7 @@ export function CollectedDatasetsPage({
 
       {/* ─── Datasets Table / Progressive Stream ─── */}
       <div className="datasets-table-container">
-        {isLoading && totalCount === 0 ? (
+        {isLoading ? (
           <div className="datasets-loading-state">
             <span className="progress-message__spinner" />
             <span>Fetching real dataset records from Supabase tables…</span>
@@ -868,41 +903,59 @@ export function CollectedDatasetsPage({
                   Failed to fetch dataset sources from Supabase: <code>{error}</code>.
                 </p>
               </>
-            ) : activeRunContext ? (
+            ) : totalCount > 0 ? (
               <>
-                <div style={{ position: 'relative', display: 'inline-block', marginBottom: 16 }}>
-                  <IconFolder size={42} className="datasets-empty-icon" />
-                  <span
-                    className="progress-message__spinner"
-                    style={{
-                      position: 'absolute',
-                      bottom: -4,
-                      right: -4,
-                      width: 18,
-                      height: 18,
-                      borderWidth: 2,
-                    }}
-                  />
-                </div>
-                <h4 className="datasets-empty-title">Waiting for incoming datasets…</h4>
-                <p className="datasets-empty-desc" style={{ maxWidth: 540 }}>
-                  The Data Collector workflow is currently searching public repositories across Kaggle, Hugging Face, GitHub, and Zenodo.
-                  As each dataset record is registered in Supabase under run <code>{activeRunContext.runId}</code>, it will appear here automatically.
+                <IconFolder size={36} className="datasets-empty-icon" />
+                <h4 className="datasets-empty-title">No matching datasets</h4>
+                <p className="datasets-empty-desc" style={{ maxWidth: 520 }}>
+                  {totalCount} {totalCount === 1 ? 'record exists' : 'records exist'} in this view, but none match the selected tab, topic, or search query.
                 </p>
-                <div style={{ marginTop: 14, display: 'flex', gap: 8, justifyContent: 'center', flexWrap: 'wrap', alignItems: 'center' }}>
-                  <span className="dataset-card__badge badge--info" style={{ fontSize: 12 }}>
-                    🟢 Live polling active every 2.5s
-                  </span>
+                <div style={{ marginTop: 14, display: 'flex', gap: 8, justifyContent: 'center', flexWrap: 'wrap' }}>
                   <button
                     type="button"
                     className="btn btn--secondary btn--xs"
                     onClick={() => {
-                      onClearRunContext?.();
-                      onClearTopicFilter?.();
+                      setSearchQuery('');
                       setTopicFilter('');
+                      setActiveTab('all');
+                      onClearTopicFilter?.();
                     }}
                   >
-                    Clear Filter (View All Datasets)
+                    Clear Filters
+                  </button>
+                </div>
+              </>
+            ) : activeRunId ? (
+              <>
+                <div style={{ position: 'relative', display: 'inline-block', marginBottom: 16 }}>
+                  <IconFolder size={42} className="datasets-empty-icon" />
+                  {isLivePolling && (
+                    <span
+                      className="progress-message__spinner"
+                      style={{
+                        position: 'absolute',
+                        bottom: -4,
+                        right: -4,
+                        width: 18,
+                        height: 18,
+                        borderWidth: 2,
+                      }}
+                    />
+                  )}
+                </div>
+                <h4 className="datasets-empty-title">
+                  {isLivePolling ? 'Waiting for incoming datasets…' : 'No datasets found for this run'}
+                </h4>
+                <p className="datasets-empty-desc" style={{ maxWidth: 540 }}>
+                  No dataset records are currently registered in Supabase for run <code>{activeRunId}</code>.
+                </p>
+                <div style={{ marginTop: 14, display: 'flex', gap: 8, justifyContent: 'center', flexWrap: 'wrap', alignItems: 'center' }}>
+                  <button
+                    type="button"
+                    className="btn btn--secondary btn--xs"
+                    onClick={handleClearRunFilter}
+                  >
+                    View All Datasets
                   </button>
                 </div>
               </>

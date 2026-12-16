@@ -1,5 +1,6 @@
 import type { SubmissionPayload, SubmissionResult } from '../types';
 import { WEBHOOK_TIMEOUT_MS } from '../config';
+import { describeResponseTopLevelKeys, normalizeConsolidatedSchema } from './schemaNormalizer';
 
 /**
  * Submit the dataset summary payload to the configured webhook.
@@ -37,17 +38,15 @@ export async function submitPayload(
 
     clearTimeout(timeoutId);
 
-    let responseBody: unknown;
-    const contentType = response.headers.get('content-type') || '';
-
-    if (contentType.includes('application/json')) {
+    // Read body once as text, then attempt JSON.parse
+    const rawText = await response.text();
+    let responseBody: unknown = rawText;
+    if (rawText.trim() !== '') {
       try {
-        responseBody = await response.json();
+        responseBody = JSON.parse(rawText);
       } catch {
-        responseBody = await response.text();
+        responseBody = rawText;
       }
-    } else {
-      responseBody = await response.text();
     }
 
     if (!response.ok) {
@@ -62,7 +61,7 @@ export async function submitPayload(
 
     // Try to extract execution ID from response if it's JSON
     let executionId: string | undefined;
-    if (responseBody && typeof responseBody === 'object') {
+    if (responseBody && typeof responseBody === 'object' && !Array.isArray(responseBody)) {
       const body = responseBody as Record<string, unknown>;
       // Check common execution ID field names
       executionId =
@@ -71,6 +70,20 @@ export async function submitPayload(
         (body.id as string) ||
         (body.workflowExecutionId as string) ||
         undefined;
+    }
+
+    // Validate that the response actually contains at least one schema entity
+    const normalized = normalizeConsolidatedSchema(responseBody);
+    if (!normalized || normalized.entities.length === 0) {
+      const topKeys = describeResponseTopLevelKeys(responseBody);
+      return {
+        status: 'error',
+        httpStatus: response.status,
+        responseBody,
+        executionId,
+        errorMessage: `Workflow completed, but no entities were found in the response. Top-level keys: ${topKeys}`,
+        submittedAt: new Date().toISOString(),
+      };
     }
 
     return {

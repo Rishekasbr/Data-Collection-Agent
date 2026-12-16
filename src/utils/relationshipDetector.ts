@@ -4,6 +4,7 @@ import type {
   ConsolidatedRelationship,
   SchemaUncertainty,
 } from '../types/schema';
+import type { DatasetInfo } from '../types';
 
 /**
  * Common non-relational attribute names that appear across multiple tables
@@ -42,12 +43,19 @@ const ACRONYM_MAP: Record<string, string> = {
   so: 'sales_order',
   pr: 'purchase_requisition',
   inv: 'invoice',
+  cus: 'customer',
   cust: 'customer',
+  customer: 'customer',
   client: 'customer',
+  cli: 'customer',
   vend: 'vendor',
+  vendor: 'vendor',
   supp: 'supplier',
+  supplier: 'supplier',
   emp: 'employee',
+  employee: 'employee',
   dept: 'department',
+  department: 'department',
   prod: 'product',
   item: 'product',
   art: 'article',
@@ -62,7 +70,545 @@ const ACRONYM_MAP: Record<string, string> = {
   wh: 'warehouse',
   ship: 'shipment',
   pay: 'payment',
+  pat: 'patient',
+  doc: 'doctor',
+  dr: 'doctor',
+  appt: 'appointment',
+  rx: 'prescription',
+  presc: 'prescription',
 };
+
+const FK_COLUMN_SUFFIX_REGEX = /_(id|fk|key|ref|no|num|number|code)$/i;
+
+const DOMAIN_KEYWORDS: Record<string, { strong: string[]; medium: string[] }> = {
+  healthcare: {
+    strong: [
+      'patient', 'patients', 'doctor', 'doctors', 'physician', 'physicians',
+      'appointment', 'appointments', 'prescription', 'prescriptions', 'diagnosis',
+      'diagnoses', 'hospital', 'clinic', 'clinical', 'medical', 'medication',
+      'pharmacy', 'ehr', 'mrn', 'ward', 'nurse', 'nurses', 'radiology',
+      'pathology', 'lab_test', 'lab_result', 'healthcare', 'health_record',
+    ],
+    medium: [
+      'dosage', 'symptom', 'symptoms', 'treatment', 'therapy', 'allergy',
+      'allergies', 'blood_type', 'blood_pressure', 'heart_rate', 'specialty',
+      'specialization', 'icd_code', 'diagnosis_code', 'admission_date',
+      'discharge_date', 'visit_date', 'clinic_id', 'patient_id', 'doctor_id',
+      'appointment_id', 'prescription_id', 'cardiologist', 'cardiology',
+      'dermatology', 'pediatrics', 'neurology', 'amoxicillin', 'ibuprofen',
+      'paracetamol', 'mri', 'xray',
+    ],
+  },
+  manufacturing: {
+    strong: [
+      'manufacturing', 'factory', 'plant', 'bom', 'bill_of_materials',
+      'work_order', 'work_orders', 'production', 'production_order',
+      'raw_material', 'raw_materials', 'machinery', 'machine', 'machines',
+      'workstation', 'workstations', 'assembly', 'fabrication', 'tooling',
+      'quality_control', 'quality_inspection', 'goods_receipt', 'goods_receipts',
+      'purchase_order', 'purchase_orders', 'supplier', 'suppliers',
+      'warehouse', 'warehouses', 'inventory',
+    ],
+    medium: [
+      'material_id', 'part_number', 'part_no', 'lot_number', 'batch_no',
+      'batch_number', 'scrap', 'defect', 'downtime', 'shift', 'operator',
+      'cycle_time', 'yield', 'lead_time', 'po_number', 'supplier_id',
+      'vendor_id', 'cus_id', 'client_id', 'unit_cost', 'reorder_level',
+      'cnc', 'lathe', 'welding', 'steel', 'aluminum', 'alloy', 'pcb',
+    ],
+  },
+  ecommerce: {
+    strong: [
+      'cart', 'carts', 'checkout', 'product_category', 'order_item',
+      'order_items', 'order_payment', 'order_payments', 'order_review',
+      'order_reviews', 'wishlist', 'marketplace', 'seller', 'sellers',
+      'storefront', 'retail', 'ecommerce', 'olist',
+    ],
+    medium: [
+      'coupon', 'promo_code', 'freight_value', 'payment_installments',
+      'shipping_limit_date', 'product_weight', 'brand', 'merchant',
+    ],
+  },
+  finance: {
+    strong: [
+      'ledger', 'journal_entry', 'bank_account', 'bank_accounts',
+      'transaction', 'transactions', 'mortgage', 'loan', 'loans',
+      'portfolio', 'asset', 'assets', 'equity', 'forex', 'banking', 'fiscal',
+    ],
+    medium: [
+      'debit', 'credit', 'iban', 'swift', 'routing_number', 'interest_rate',
+      'account_balance', 'currency_code',
+    ],
+  },
+  education: {
+    strong: [
+      'student', 'students', 'course', 'courses', 'enrollment', 'enrollments',
+      'curriculum', 'faculty', 'professor', 'transcript', 'classroom',
+      'semester', 'university', 'school',
+    ],
+    medium: ['gpa', 'tuition', 'student_id', 'course_id', 'credits', 'campus'],
+  },
+  hr: {
+    strong: [
+      'employee', 'employees', 'attendance', 'leave_request', 'payroll',
+      'recruitment', 'candidate', 'applicant', 'job_posting', 'designation',
+      'department', 'departments', 'onboarding',
+    ],
+    medium: [
+      'employee_id', 'hire_date', 'salary', 'bonus', 'manager_id',
+      'termination_date', 'leave_balance',
+    ],
+  },
+  logistics: {
+    strong: [
+      'shipment', 'shipments', 'freight', 'carrier', 'fleet', 'vehicle',
+      'vehicles', 'driver', 'drivers', 'manifest', 'consignment', 'customs',
+      'waypoint', 'logistics',
+    ],
+    medium: [
+      'tracking_number', 'waybill', 'bill_of_lading', 'container_id',
+    ],
+  },
+  insurance: {
+    strong: [
+      'policy', 'policies', 'policyholder', 'claim', 'claims',
+      'underwriting', 'actuarial', 'premium', 'beneficiary', 'deductible',
+      'coverage',
+    ],
+    medium: ['policy_id', 'claim_id', 'policy_number'],
+  },
+};
+
+function singularWord(w: string): string {
+  if (w.endsWith('ies') && w.length > 3) return w.slice(0, -3) + 'y';
+  if (w.endsWith('ses') || w.endsWith('xes') || w.endsWith('ches') || w.endsWith('shes')) {
+    return w.slice(0, -2);
+  }
+  if (w.endsWith('s') && !/(ss|us|is)$/.test(w) && w.length > 3) return w.slice(0, -1);
+  return w;
+}
+
+function tokenizeSignals(texts: string[]): Set<string> {
+  const out = new Set<string>();
+  for (const raw of texts) {
+    if (!raw) continue;
+    const spaced = raw
+      .replace(/\.csv$/i, '')
+      .replace(/([a-z])([A-Z])/g, '$1 $2')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim();
+    if (!spaced) continue;
+    const words = spaced.split(/\s+/).filter(Boolean);
+    const fullSnake = words.join('_');
+    out.add(fullSnake);
+    out.add(words.map(singularWord).join('_'));
+    for (let i = 0; i < words.length; i++) {
+      out.add(words[i]);
+      out.add(singularWord(words[i]));
+      if (i + 1 < words.length) {
+        out.add(`${words[i]}_${words[i + 1]}`);
+        out.add(`${singularWord(words[i])}_${singularWord(words[i + 1])}`);
+      }
+    }
+  }
+  return out;
+}
+
+export function detectDomainFromSignals(signals: {
+  tableNames: string[];
+  columnNames: string[];
+  sampleValues: string[];
+}): { domain: string; score: number } {
+  const tableTokens = tokenizeSignals(signals.tableNames);
+  const colTokens = tokenizeSignals(signals.columnNames);
+  const sampleTokens = tokenizeSignals(signals.sampleValues);
+
+  const scores: Array<{ domain: string; score: number }> = [];
+
+  for (const [domain, kw] of Object.entries(DOMAIN_KEYWORDS)) {
+    let score = 0;
+    for (const term of kw.strong) {
+      if (tableTokens.has(term)) score += 3;
+      else if (colTokens.has(term)) score += 2;
+      else if (sampleTokens.has(term)) score += 1;
+    }
+    for (const term of kw.medium) {
+      if (tableTokens.has(term)) score += 2;
+      else if (colTokens.has(term)) score += 2;
+      else if (sampleTokens.has(term)) score += 1;
+    }
+    if (score > 0) {
+      scores.push({ domain, score });
+    }
+  }
+
+  scores.sort((a, b) => b.score - a.score);
+  if (scores.length === 0) return { domain: 'unknown', score: 0 };
+
+  const top = scores[0];
+  const second = scores[1];
+  if (top.score < 3) return { domain: 'unknown', score: top.score };
+  if (second && top.score - second.score < 2) return { domain: 'unknown', score: top.score };
+
+  return top;
+}
+
+interface SampleColumnData {
+  values: Set<string>;
+  list: string[];
+  isTruncated: boolean;
+}
+
+function normalizeSampleVal(val: unknown): string {
+  if (val === null || val === undefined) return '';
+  const s = String(val).trim();
+  if (!s || /^(null|na|n\/a|nan|#n\/a|none)$/i.test(s)) return '';
+  return s;
+}
+
+function buildDatasetContext(
+  entities: ConsolidatedEntity[],
+  uploadedDatasets?: DatasetInfo[]
+): {
+  entityDatasets: Map<string, Set<string>>;
+  domainMode: 'same' | 'different';
+  sampleDataMap: Map<string, SampleColumnData>;
+} {
+  const entityDatasets = new Map<string, Set<string>>();
+  const datasetSignals = new Map<string, { tableNames: Set<string>; columnNames: Set<string>; sampleValues: string[] }>();
+  const sampleDataMap = new Map<string, SampleColumnData>();
+
+  const ensureDsSignal = (ds: string) => {
+    const key = ds.trim();
+    if (!datasetSignals.has(key)) {
+      datasetSignals.set(key, { tableNames: new Set(), columnNames: new Set(), sampleValues: [] });
+    }
+    return datasetSignals.get(key)!;
+  };
+
+  const addEntDataset = (entName: string, ds: string) => {
+    const cleanDs = ds.trim();
+    if (!cleanDs) return;
+    const key = entName.toLowerCase().trim();
+    if (!entityDatasets.has(key)) entityDatasets.set(key, new Set());
+    entityDatasets.get(key)!.add(cleanDs);
+  };
+
+  const cleanTblName = (t: string) => t.toLowerCase().trim().replace(/\.csv$/i, '');
+
+  const tableToDatasets = new Map<string, string[]>();
+  if (Array.isArray(uploadedDatasets)) {
+    for (const ds of uploadedDatasets) {
+      const dsName = (ds.dataset_name || '').trim();
+      if (!dsName) continue;
+      const sig = ensureDsSignal(dsName);
+
+      for (const tbl of ds.tables || []) {
+        const tClean = cleanTblName(tbl.table_name || '');
+        if (!tClean) continue;
+        sig.tableNames.add(tbl.table_name);
+        (tbl.columns || []).forEach((c) => sig.columnNames.add(c));
+
+        if (!tableToDatasets.has(tClean)) tableToDatasets.set(tClean, []);
+        tableToDatasets.get(tClean)!.push(dsName);
+
+        const rows = Array.isArray(tbl.sample_rows) ? tbl.sample_rows : [];
+        const isTruncated =
+          typeof tbl.total_data_rows === 'number' && tbl.total_data_rows > rows.length;
+
+        const colNames = tbl.columns || [];
+        for (const row of rows) {
+          if (Array.isArray(row)) {
+            row.forEach((cell, idx) => {
+              const colName = colNames[idx];
+              const cleanVal = normalizeSampleVal(cell);
+              if (cleanVal) {
+                sig.sampleValues.push(cleanVal);
+                if (colName) {
+                  const colKey = `${tClean}::${colName.toLowerCase().trim()}`;
+                  if (!sampleDataMap.has(colKey)) {
+                    sampleDataMap.set(colKey, { values: new Set(), list: [], isTruncated });
+                  }
+                  const entry = sampleDataMap.get(colKey)!;
+                  if (!entry.values.has(cleanVal)) {
+                    entry.values.add(cleanVal);
+                    entry.list.push(cleanVal);
+                  }
+                }
+              }
+            });
+          } else if (row && typeof row === 'object') {
+            for (const [colName, cell] of Object.entries(row)) {
+              const cleanVal = normalizeSampleVal(cell);
+              if (cleanVal) {
+                sig.sampleValues.push(cleanVal);
+                const colKey = `${tClean}::${colName.toLowerCase().trim()}`;
+                if (!sampleDataMap.has(colKey)) {
+                  sampleDataMap.set(colKey, { values: new Set(), list: [], isTruncated });
+                }
+                const entry = sampleDataMap.get(colKey)!;
+                if (!entry.values.has(cleanVal)) {
+                  entry.values.add(cleanVal);
+                  entry.list.push(cleanVal);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  for (const ent of entities) {
+    const entKey = cleanTblName(ent.name);
+
+    for (const st of ent.source_tables || []) {
+      const ds = (st.dataset || '').trim();
+      const tbl = st.table || ent.name;
+      if (ds) {
+        addEntDataset(ent.name, ds);
+        const sig = ensureDsSignal(ds);
+        sig.tableNames.add(tbl);
+        ent.columns.forEach((c) => sig.columnNames.add(c.name));
+      }
+    }
+
+    for (const col of ent.columns) {
+      for (const src of col.sources || []) {
+        const ds = (src.dataset || '').trim();
+        if (ds) {
+          addEntDataset(ent.name, ds);
+          const sig = ensureDsSignal(ds);
+          if (src.table) sig.tableNames.add(src.table);
+          sig.columnNames.add(src.column || col.name);
+        }
+      }
+    }
+
+    const candidateTbls = [
+      entKey,
+      ...(ent.source_tables || []).map((st) => cleanTblName(st.table)),
+    ].filter(Boolean);
+    for (const cand of candidateTbls) {
+      const matchedDsList = tableToDatasets.get(cand);
+      if (matchedDsList) {
+        matchedDsList.forEach((dsName) => addEntDataset(ent.name, dsName));
+      }
+      if (cand !== entKey) {
+        for (const col of ent.columns) {
+          const srcSampleKey = `${cand}::${col.name.toLowerCase().trim()}`;
+          const entSampleKey = `${entKey}::${col.name.toLowerCase().trim()}`;
+          if (!sampleDataMap.has(entSampleKey) && sampleDataMap.has(srcSampleKey)) {
+            sampleDataMap.set(entSampleKey, sampleDataMap.get(srcSampleKey)!);
+          }
+        }
+      }
+    }
+  }
+
+  const allDatasetNames = Array.from(datasetSignals.keys()).filter(Boolean);
+  if (allDatasetNames.length <= 1) {
+    return { entityDatasets, domainMode: 'same', sampleDataMap };
+  }
+
+  const detectedDomains = allDatasetNames.map((ds) => {
+    const sig = datasetSignals.get(ds)!;
+    return detectDomainFromSignals({
+      tableNames: Array.from(sig.tableNames),
+      columnNames: Array.from(sig.columnNames),
+      sampleValues: sig.sampleValues,
+    }).domain;
+  });
+
+  const firstDomain = detectedDomains[0];
+  const allSameClearDomain =
+    firstDomain !== 'unknown' && detectedDomains.every((d) => d === firstDomain);
+
+  return {
+    entityDatasets,
+    domainMode: allSameClearDomain ? 'same' : 'different',
+    sampleDataMap,
+  };
+}
+
+function shareAnyDataset(
+  entA: string,
+  entB: string,
+  entityDatasets: Map<string, Set<string>>
+): boolean {
+  const setA = entityDatasets.get(entA.toLowerCase().trim());
+  const setB = entityDatasets.get(entB.toLowerCase().trim());
+  if (!setA || !setB || setA.size === 0 || setB.size === 0) return false;
+  for (const ds of setA) {
+    if (setB.has(ds)) return true;
+  }
+  return false;
+}
+
+function fkColumnMatchesTargetEntity(fkColName: string, targetEntityName: string): boolean {
+  const cleanFk = fkColName
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+
+  if (/^(id|uuid|guid|code|key|pk)$/.test(cleanFk)) return false;
+  if (!FK_COLUMN_SUFFIX_REGEX.test(cleanFk)) return false;
+
+  const baseFk = cleanFk.replace(FK_COLUMN_SUFFIX_REGEX, '').replace(/^_+|_+$/g, '');
+  if (!baseFk || baseFk.length < 2) return false;
+
+  const canonicalFk = ACRONYM_MAP[baseFk] || singularWord(baseFk);
+  const { tokens, singular, acronym } = extractEntityTokens(targetEntityName);
+
+  for (const tok of tokens) {
+    const cleanTok = tok.replace(/[^a-z0-9]+/g, '_');
+    const canonicalTok = ACRONYM_MAP[cleanTok] || singularWord(cleanTok);
+    if (
+      baseFk === cleanTok ||
+      baseFk === canonicalTok ||
+      canonicalFk === cleanTok ||
+      canonicalFk === canonicalTok ||
+      singular === baseFk ||
+      singular === canonicalFk ||
+      (acronym.length >= 2 && baseFk === acronym)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasCompatibleSampleValues(
+  childEntity: string,
+  childCol: string,
+  parentEntity: string,
+  parentCol: string,
+  sampleDataMap: Map<string, SampleColumnData>
+): boolean {
+  const childData = sampleDataMap.get(`${childEntity.toLowerCase().trim()}::${childCol.toLowerCase().trim()}`);
+  const parentData = sampleDataMap.get(`${parentEntity.toLowerCase().trim()}::${parentCol.toLowerCase().trim()}`);
+
+  if (!childData || !parentData || childData.list.length === 0 || parentData.list.length === 0) {
+    return true;
+  }
+
+  let hasOverlap = false;
+  for (const v of childData.list) {
+    if (parentData.values.has(v)) {
+      hasOverlap = true;
+      break;
+    }
+  }
+  if (hasOverlap) return true;
+
+  if (!parentData.isTruncated) {
+    return false;
+  }
+
+  const allInts = (arr: string[]) => arr.every((s) => /^-?\d+$/.test(s));
+  if (allInts(childData.list) && allInts(parentData.list)) return true;
+
+  const extractPrefix = (s: string) => {
+    const m = s.match(/^([A-Za-z_-]+)\d+$/);
+    return m ? m[1].toLowerCase() : null;
+  };
+  const childPrefixes = new Set(childData.list.map(extractPrefix).filter(Boolean));
+  const parentPrefixes = new Set(parentData.list.map(extractPrefix).filter(Boolean));
+  if (childPrefixes.size > 0 && parentPrefixes.size > 0) {
+    for (const p of childPrefixes) {
+      if (parentPrefixes.has(p)) return true;
+    }
+    return false;
+  }
+
+  return allInts(childData.list) === allInts(parentData.list);
+}
+
+function isEntityPrimaryKeyColumn(entity: ConsolidatedEntity, col: ConsolidatedColumn): boolean {
+  const colLower = col.name.toLowerCase().trim().replace(/[^a-z0-9]+/g, '_');
+  const { singular, acronym } = extractEntityTokens(entity.name);
+  return Boolean(
+    col.is_primary_key ||
+      entity.primary_keys?.some((pk) => pk.toLowerCase().trim() === col.name.toLowerCase().trim()) ||
+      colLower === 'id' ||
+      colLower === 'uuid' ||
+      colLower === `${singular}_id` ||
+      (acronym.length >= 2 && colLower === `${acronym}_id`)
+  );
+}
+
+function isValidSchemaStatedDeclaredRel(
+  rel: ConsolidatedRelationship,
+  entities: ConsolidatedEntity[],
+  entityDatasets: Map<string, Set<string>>,
+  domainMode: 'same' | 'different',
+  sampleDataMap: Map<string, SampleColumnData>
+): boolean {
+  if (domainMode === 'same') return true;
+
+  const srcColLower = (rel.source_column || '').toLowerCase().trim();
+  const tgtColLower = (rel.target_column || '').toLowerCase().trim();
+
+  // Remove ALL id -> id links (both across and within datasets) in DIFFERENT domain mode
+  if (srcColLower === tgtColLower && /^(?:id|uuid|guid|code|key|pk)$/.test(srcColLower)) {
+    return false;
+  }
+
+  const srcEnt = entities.find((e) => e.name.toLowerCase().trim() === rel.source_entity.toLowerCase().trim());
+  const tgtEnt = entities.find((e) => e.name.toLowerCase().trim() === rel.target_entity.toLowerCase().trim());
+  if (!srcEnt || !tgtEnt) return false;
+  if (srcEnt.name === tgtEnt.name && srcColLower === tgtColLower) return false;
+
+  if (srcColLower === tgtColLower && GENERIC_NON_RELATIONAL_COLUMNS.has(srcColLower)) {
+    return false;
+  }
+
+  const srcCol = srcEnt.columns.find((c) => c.name.toLowerCase().trim() === srcColLower);
+  const tgtCol = tgtEnt.columns.find((c) => c.name.toLowerCase().trim() === tgtColLower);
+
+  const sameDataset = shareAnyDataset(srcEnt.name, tgtEnt.name, entityDatasets);
+  const hasExplicitDatasetInfo =
+    (entityDatasets.get(srcEnt.name.toLowerCase().trim())?.size || 0) > 0 &&
+    (entityDatasets.get(tgtEnt.name.toLowerCase().trim())?.size || 0) > 0;
+
+  const isExplicitConstraint = Boolean(
+    rel.reason &&
+      (/Declared entity foreign key/i.test(rel.reason) ||
+        /Column foreign key reference/i.test(rel.reason))
+  );
+  if (hasExplicitDatasetInfo && !sameDataset && !isExplicitConstraint) {
+    return false;
+  }
+
+  if (srcColLower === tgtColLower && FK_COLUMN_SUFFIX_REGEX.test(srcColLower)) {
+    const srcMatches = fkColumnMatchesTargetEntity(srcColLower, tgtEnt.name);
+    const tgtMatches = fkColumnMatchesTargetEntity(tgtColLower, srcEnt.name);
+    if (!srcMatches && !tgtMatches && !isExplicitConstraint) {
+      return false;
+    }
+  }
+
+  const srcIsPk = srcCol ? isEntityPrimaryKeyColumn(srcEnt, srcCol) : false;
+  const tgtIsPk = tgtCol ? isEntityPrimaryKeyColumn(tgtEnt, tgtCol) : false;
+
+  const srcFkToTgtPk =
+    tgtIsPk &&
+    (fkColumnMatchesTargetEntity(srcColLower, tgtEnt.name) ||
+      Boolean(srcCol?.is_foreign_key && FK_COLUMN_SUFFIX_REGEX.test(srcColLower)) ||
+      isExplicitConstraint) &&
+    hasCompatibleSampleValues(srcEnt.name, srcColLower, tgtEnt.name, tgtColLower, sampleDataMap);
+
+  const tgtFkToSrcPk =
+    srcIsPk &&
+    (fkColumnMatchesTargetEntity(tgtColLower, srcEnt.name) ||
+      Boolean(tgtCol?.is_foreign_key && FK_COLUMN_SUFFIX_REGEX.test(tgtColLower)) ||
+      isExplicitConstraint) &&
+    hasCompatibleSampleValues(tgtEnt.name, tgtColLower, srcEnt.name, srcColLower, sampleDataMap);
+
+  return srcFkToTgtPk || tgtFkToSrcPk;
+}
 
 /**
  * Check if a column name represents a potential business identifier or key.
@@ -218,17 +764,28 @@ export function getCanonicalIdentifier(colName: string): string {
  */
 export function detectMissingRelationships(
   entities: ConsolidatedEntity[],
-  existingRelationships: ConsolidatedRelationship[]
+  existingRelationships: ConsolidatedRelationship[],
+  options?: { uploadedDatasets?: DatasetInfo[] }
 ): {
   enrichedRelationships: ConsolidatedRelationship[];
   newUncertainties: SchemaUncertainty[];
+  domainMode: 'same' | 'different';
 } {
-  const enrichedRelationships: ConsolidatedRelationship[] = [...existingRelationships];
+  const { entityDatasets, domainMode, sampleDataMap } = buildDatasetContext(
+    entities,
+    options?.uploadedDatasets
+  );
+
+  const filteredExisting = existingRelationships.filter((rel) =>
+    isValidSchemaStatedDeclaredRel(rel, entities, entityDatasets, domainMode, sampleDataMap)
+  );
+
+  const enrichedRelationships: ConsolidatedRelationship[] = [...filteredExisting];
   const newUncertainties: SchemaUncertainty[] = [];
 
   // Track existing relationship connections to avoid duplicates (bidirectional)
   const existingLinks = new Set<string>();
-  for (const rel of existingRelationships) {
+  for (const rel of filteredExisting) {
     const sEnt = rel.source_entity.toLowerCase().trim();
     const sCol = rel.source_column.toLowerCase().trim();
     const tEnt = rel.target_entity.toLowerCase().trim();
@@ -241,7 +798,7 @@ export function detectMissingRelationships(
     existingLinks.add(`${tEnt}.${tCol}==${sEnt}.${sCol}`);
   }
 
-  let autoRelIndex = existingRelationships.length + 1;
+  let autoRelIndex = filteredExisting.length + 1;
 
   // Helper to test if a pair is already linked
   const isAlreadyLinked = (entA: string, colA: string, entB: string, colB: string): boolean => {
@@ -268,7 +825,63 @@ export function detectMissingRelationships(
     existingLinks.add(`${b}.${cb}==${a}.${ca}`);
   };
 
-  // Compare every entity pair
+  // Step A: Schema-stated connections inside the same dataset
+  // (e.g. patient_id -> patients.id, cus_id -> clients.id, with compatible/matching sample values)
+  for (let i = 0; i < entities.length; i++) {
+    for (let j = 0; j < entities.length; j++) {
+      if (i === j) continue;
+      const childEnt = entities[i];
+      const parentEnt = entities[j];
+
+      const childDsCount = entityDatasets.get(childEnt.name.toLowerCase().trim())?.size || 0;
+      const parentDsCount = entityDatasets.get(parentEnt.name.toLowerCase().trim())?.size || 0;
+      if ((childDsCount > 0 || parentDsCount > 0) && !shareAnyDataset(childEnt.name, parentEnt.name, entityDatasets)) {
+        continue;
+      }
+
+      const parentPkCols = parentEnt.columns.filter((c) => isEntityPrimaryKeyColumn(parentEnt, c));
+      if (parentPkCols.length === 0) continue;
+
+      for (const childCol of childEnt.columns) {
+        if (GENERIC_NON_RELATIONAL_COLUMNS.has(childCol.name.toLowerCase().trim())) continue;
+        if (!fkColumnMatchesTargetEntity(childCol.name, parentEnt.name)) continue;
+
+        for (const parentCol of parentPkCols) {
+          if (isAlreadyLinked(childEnt.name, childCol.name, parentEnt.name, parentCol.name)) continue;
+          if (!areDataTypesCompatible(childCol.data_type, parentCol.data_type)) continue;
+          if (!hasCompatibleSampleValues(childEnt.name, childCol.name, parentEnt.name, parentCol.name, sampleDataMap)) {
+            continue;
+          }
+
+          childCol.is_foreign_key = true;
+          enrichedRelationships.push({
+            id: `rel-${autoRelIndex++}-${childEnt.name}-${parentEnt.name}-${childCol.name}`,
+            source_entity: childEnt.name,
+            source_column: childCol.name,
+            target_entity: parentEnt.name,
+            target_column: parentCol.name,
+            type: '1:N',
+            status: 'confirmed',
+            reason: `Schema-stated FK: ${childEnt.name}.${childCol.name} references ${parentEnt.name}.${parentCol.name}`,
+            confidence: 0.96,
+            is_mapped_to_entities: true,
+          });
+          markLinked(childEnt.name, childCol.name, parentEnt.name, parentCol.name);
+        }
+      }
+    }
+  }
+
+  // DIFFERENT or unclear domains: show ONLY schema-stated connections.
+  if (domainMode === 'different') {
+    return {
+      enrichedRelationships,
+      newUncertainties,
+      domainMode,
+    };
+  }
+
+  // Compare every entity pair (SAME domain heuristic key-matching)
   for (let i = 0; i < entities.length; i++) {
     for (let j = i + 1; j < entities.length; j++) {
       const entA = entities[i];
@@ -474,6 +1087,7 @@ export function detectMissingRelationships(
   return {
     enrichedRelationships,
     newUncertainties,
+    domainMode,
   };
 }
 

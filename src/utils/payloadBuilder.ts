@@ -3,7 +3,6 @@ import type {
   SubmissionPayload,
   PayloadDataset,
   PayloadTable,
-  UserRequirements,
 } from '../types';
 
 /**
@@ -11,10 +10,7 @@ import type {
  * Only includes datasets and tables that are not excluded.
  * Validates all counts match actual content.
  */
-export function buildPayload(
-  datasets: DatasetInfo[],
-  userRequirements?: UserRequirements
-): SubmissionPayload {
+export function buildPayload(datasets: DatasetInfo[]): SubmissionPayload {
   // Only include datasets that are explicitly selected (!excluded) and completed
   const approvedDatasets = datasets.filter(
     (d) => !d.excluded && d.processing_status === 'complete'
@@ -59,18 +55,11 @@ export function buildPayload(
     0
   );
 
-  const activeRequirement = userRequirements?.active_requirement?.trim() || '';
-
   return {
     datasets: payloadDatasets,
     summary: {
       dataset_count: payloadDatasets.length,
       total_table_count: totalTableCount,
-    },
-    user_requirement: activeRequirement,
-    user_requirements: userRequirements || {
-      messages: [],
-      active_requirement: '',
     },
   };
 }

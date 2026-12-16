@@ -1,5 +1,6 @@
 import { useState, useMemo } from 'react';
 import type { ConsolidatedSchema } from '../types/schema';
+import type { DatasetInfo } from '../types';
 import { normalizeConsolidatedSchema } from '../utils/schemaNormalizer';
 import { downloadConsolidatedSchema } from '../utils/schemaDownloader';
 import type { SchemaRunRecord } from '../utils/supabaseClient';
@@ -31,6 +32,7 @@ interface SchemaExplorerPageProps {
   activeRawData: unknown;
   activeRequirement?: string;
   sourceDatasetNames?: string[];
+  uploadedDatasets?: DatasetInfo[];
   historyRuns: SchemaRunRecord[];
   selectedRunId: string | null;
   onSelectRunId: (id: string | null) => void;
@@ -45,6 +47,7 @@ export function SchemaExplorerPage({
   activeRawData,
   activeRequirement: _activeRequirement,
   sourceDatasetNames = [],
+  uploadedDatasets,
   historyRuns,
   selectedRunId,
   onSelectRunId,
@@ -91,9 +94,9 @@ export function SchemaExplorerPage({
     if (!activeRawData) {
       return emptySchema;
     }
-    const result = normalizeConsolidatedSchema(activeRawData);
+    const result = normalizeConsolidatedSchema(activeRawData, undefined, uploadedDatasets);
     return result || emptySchema;
-  }, [activeRawData]);
+  }, [activeRawData, uploadedDatasets]);
 
   const activeRunRecord = useMemo(() => {
     if (selectedRunId) {

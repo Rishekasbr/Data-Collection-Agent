@@ -249,83 +249,105 @@ export function deduplicateDatasetRows(rows: DatasetSourceRow[]): DatasetSourceR
 const REAL_TABLE_COLUMNS =
   'id,dataset_name,platform,source_url,download_url,file_name,file_type,request_topic,collection_run_id,collected_at';
 
+const DATASET_PAGE_SIZE = 1000;
+const DATASET_MAX_PAGES = 20;
+
+async function fetchPagedDatasetRows(
+  tableName: 'dataset_sources' | 'dataset_sources_huggingface' | 'github_dataset_sources' | 'zenodo_dataset_sources',
+  filterQuery = ''
+): Promise<{ data: Record<string, unknown>[]; error: string | null }> {
+  const allRows: Record<string, unknown>[] = [];
+  const prefix = filterQuery ? `${filterQuery}&` : '';
+
+  for (let page = 0; page < DATASET_MAX_PAGES; page++) {
+    const offset = page * DATASET_PAGE_SIZE;
+    const res = await postgrestRequest<Record<string, unknown>[]>(
+      `${tableName}?select=${REAL_TABLE_COLUMNS}&${prefix}order=collected_at.desc.nullslast,id.desc&limit=${DATASET_PAGE_SIZE}&offset=${offset}`
+    );
+
+    if (res.error) {
+      return { data: allRows, error: res.error };
+    }
+
+    const batch = res.data || [];
+    allRows.push(...batch);
+
+    if (batch.length < DATASET_PAGE_SIZE) {
+      break;
+    }
+  }
+
+  return { data: allRows, error: null };
+}
+
 export async function fetchDatasetSources(
   tableName: 'dataset_sources' | 'dataset_sources_huggingface' | 'github_dataset_sources' | 'zenodo_dataset_sources',
   topicFilter?: string,
   runId?: string
 ): Promise<{ data: DatasetSourceRow[]; error: string | null; matchedByTopic?: boolean }> {
   const defaultPlat = TABLE_DEFAULT_PLATFORMS[tableName] || 'Dataset Source';
+  const cleanRunId = (runId || '').trim();
 
   if (!isSupabaseConfigured()) {
-    // Return sample local records if available
     const local = getLocalData<Record<string, unknown>>(tableName).map((r) =>
       normalizeDatasetRow(r, defaultPlat)
     );
-    if (runId) {
-      const runFiltered = local.filter((r) => r.collection_run_id === runId);
-      if (runFiltered.length > 0) {
-        return { data: deduplicateDatasetRows(runFiltered), error: null, matchedByTopic: false };
-      }
+    if (cleanRunId) {
+      const runFiltered = local.filter((r) => String(r.collection_run_id || '').trim() === cleanRunId);
+      return { data: deduplicateDatasetRows(runFiltered), error: null, matchedByTopic: false };
     }
     if (topicFilter && topicFilter.trim()) {
       const topicFiltered = local.filter((r) =>
-        r.request_topic?.toLowerCase().includes(topicFilter.toLowerCase())
+        r.request_topic?.toLowerCase().includes(topicFilter.trim().toLowerCase())
       );
-      if (topicFiltered.length > 0) {
-        return { data: deduplicateDatasetRows(topicFiltered), error: null, matchedByTopic: true };
-      }
+      return { data: deduplicateDatasetRows(topicFiltered), error: null, matchedByTopic: true };
     }
     return { data: deduplicateDatasetRows(local), error: null, matchedByTopic: false };
   }
 
-  if (runId) {
-    const runRes = await postgrestRequest<Record<string, unknown>[]>(
-      `${tableName}?select=${REAL_TABLE_COLUMNS}&collection_run_id=eq.${encodeURIComponent(runId)}&order=collected_at.desc.nullslast`
+  // Strict run filter: return ONLY records matching collection_run_id (no fallback to all tables).
+  if (cleanRunId) {
+    const runRes = await fetchPagedDatasetRows(
+      tableName,
+      `collection_run_id=eq.${encodeURIComponent(cleanRunId)}`
     );
-
     if (runRes.error) {
       return { data: [], error: runRes.error, matchedByTopic: false };
     }
-    if (runRes.data && runRes.data.length > 0) {
-      const normalized = deduplicateDatasetRows(runRes.data.map((r) => normalizeDatasetRow(r, defaultPlat)));
-      return { data: normalized, error: null, matchedByTopic: false };
-    }
+    const normalized = deduplicateDatasetRows(
+      runRes.data.map((r) => normalizeDatasetRow(r, defaultPlat))
+    );
+    return { data: normalized, error: null, matchedByTopic: false };
   }
 
-  let topicError: string | null = null;
-
-  // Fall back to the topic filter when no rows match the active run.
+  // Explicit topic filter when requested
   if (topicFilter && topicFilter.trim()) {
     const cleanFilter = topicFilter.trim().replace(/…$/, '');
-    const topicRes = await postgrestRequest<Record<string, unknown>[]>(
-      `${tableName}?select=${REAL_TABLE_COLUMNS}&request_topic=ilike.*${encodeURIComponent(cleanFilter)}*&order=collected_at.desc.nullslast`
+    const topicRes = await fetchPagedDatasetRows(
+      tableName,
+      `request_topic=ilike.*${encodeURIComponent(cleanFilter)}*`
     );
-
-    if (topicRes.data && topicRes.data.length > 0) {
-      const normalized = deduplicateDatasetRows(topicRes.data.map((r) => normalizeDatasetRow(r, defaultPlat)));
-      return { data: normalized, error: null, matchedByTopic: true };
+    if (topicRes.error) {
+      return { data: [], error: topicRes.error, matchedByTopic: false };
     }
-    topicError = topicRes.error;
+    const normalized = deduplicateDatasetRows(
+      topicRes.data.map((r) => normalizeDatasetRow(r, defaultPlat))
+    );
+    return { data: normalized, error: null, matchedByTopic: true };
   }
 
-  // Final fallback: query all real columns ordered by collected_at.
-  const allRes = await postgrestRequest<Record<string, unknown>[]>(
-    `${tableName}?select=${REAL_TABLE_COLUMNS}&order=collected_at.desc.nullslast`
+  // Default: fetch all records across pages
+  const allRes = await fetchPagedDatasetRows(tableName);
+  if (allRes.error && allRes.data.length === 0) {
+    return { data: [], error: allRes.error, matchedByTopic: false };
+  }
+
+  const normalized = deduplicateDatasetRows(
+    allRes.data.map((r) => normalizeDatasetRow(r, defaultPlat))
   );
-
-  if (allRes.data && allRes.data.length > 0) {
-    const normalized = deduplicateDatasetRows(allRes.data.map((r) => normalizeDatasetRow(r, defaultPlat)));
-    return {
-      data: normalized,
-      error: null,
-      matchedByTopic: false,
-    };
-  }
-
-  // Return any database error encountered so the UI displays the true reason
   return {
-    data: [],
-    error: allRes.error || topicError,
+    data: normalized,
+    error: allRes.error,
     matchedByTopic: false,
   };
 }
@@ -553,10 +575,35 @@ function deduplicateRuns(runs: SchemaRunRecord[]): SchemaRunRecord[] {
 }
 
 // ─── 4. Schema Generation Runs API ──────────────────────────────────
+const SCHEMA_CACHE_VERSION_KEY = 'dc_agent_schema_cache_version';
+const CURRENT_SCHEMA_CACHE_VERSION = 'v2-domain-rels';
+
+export function clearLegacySchemaCacheOnce(): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    if (window.localStorage.getItem(SCHEMA_CACHE_VERSION_KEY) === CURRENT_SCHEMA_CACHE_VERSION) {
+      return;
+    }
+    window.localStorage.removeItem(`${STORAGE_PREFIX}schema_runs`);
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const k = window.localStorage.key(i);
+      if (k && k.startsWith('er-diagram-layout-v1:')) {
+        keysToRemove.push(k);
+      }
+    }
+    keysToRemove.forEach((k) => window.localStorage.removeItem(k));
+    window.localStorage.setItem(SCHEMA_CACHE_VERSION_KEY, CURRENT_SCHEMA_CACHE_VERSION);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export async function fetchSchemaRunsWithStatus(): Promise<{
   runs: SchemaRunRecord[];
   error: string | null;
 }> {
+  clearLegacySchemaCacheOnce();
   const localRuns = deduplicateRuns(getLocalData<SchemaRunRecord>('schema_runs'));
 
   if (!isSupabaseConfigured()) {

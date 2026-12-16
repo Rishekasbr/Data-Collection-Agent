@@ -7,65 +7,177 @@ import type {
   SchemaUncertainty,
   ColumnSourceReference,
 } from '../types/schema';
+import type { DatasetInfo } from '../types';
 import {
   detectMissingRelationships,
   validateRelationships,
 } from './relationshipDetector';
 
-/**
- * Robustly extract JSON object from raw response (which could be string, object, array, or nested).
- */
-export function extractJsonObject(input: unknown): Record<string, unknown> | null {
-  if (!input) return null;
+const SKIP_WRAPPER_KEYS = new Set([
+  'datasets',
+  'source_schema',
+  'sourceSchema',
+  'source_datasets',
+  'sourceDatasets',
+  'payload',
+  'request',
+  'raw_input',
+  'rawInput',
+  'user_requirements',
+  'userRequirements',
+  'user_requirement',
+  'userRequirement',
+]);
 
-  let current: unknown = input;
+const PREFERRED_WRAPPER_KEYS = [
+  'consolidated_schema',
+  'consolidatedSchema',
+  '_responseData',
+  'responseData',
+  'schema',
+  'data',
+  'result',
+  'output',
+  'body',
+  'response',
+  'json',
+  'items',
+] as const;
 
-  // If input is a string, attempt parsing JSON (handling possible markdown fences)
-  if (typeof current === 'string') {
-    const trimmed = current.trim();
-    // Strip markdown code fences if present (e.g. ```json ... ```)
-    const jsonMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
-    const textToParse = jsonMatch ? jsonMatch[1] : trimmed;
-    try {
-      current = JSON.parse(textToParse);
-    } catch {
-      return null;
+const MAX_EXTRACT_DEPTH = 16;
+
+function isSchemaCandidateObject(obj: Record<string, unknown>): boolean {
+  if (
+    Array.isArray(obj.entities) ||
+    Array.isArray(obj.consolidated_entities) ||
+    Array.isArray(obj.consolidatedEntities) ||
+    Array.isArray(obj.schema_entities)
+  ) {
+    return true;
+  }
+  if (
+    Array.isArray(obj.tables) &&
+    obj.dataset_name === undefined &&
+    obj.original_zip_filename === undefined
+  ) {
+    return true;
+  }
+  if (Array.isArray(obj.nodes)) {
+    return true;
+  }
+  return false;
+}
+
+function tryParseJsonString(value: string): unknown {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const jsonMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
+  const textToParse = (jsonMatch ? jsonMatch[1] : trimmed).trim();
+  if (
+    !(textToParse.startsWith('{') && textToParse.endsWith('}')) &&
+    !(textToParse.startsWith('[') && textToParse.endsWith(']'))
+  ) {
+    return null;
+  }
+  try {
+    return JSON.parse(textToParse);
+  } catch {
+    return null;
+  }
+}
+
+function findSchemaObjectRecursive(
+  node: unknown,
+  depth: number,
+  visited: Set<object>
+): Record<string, unknown> | null {
+  if (depth > MAX_EXTRACT_DEPTH || node === null || node === undefined) {
+    return null;
+  }
+
+  if (typeof node === 'string') {
+    const parsed = tryParseJsonString(node);
+    if (parsed === null) return null;
+    return findSchemaObjectRecursive(parsed, depth + 1, visited);
+  }
+
+  if (typeof node !== 'object') {
+    return null;
+  }
+
+  if (visited.has(node)) {
+    return null;
+  }
+  visited.add(node);
+
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const found = findSchemaObjectRecursive(item, depth + 1, visited);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  const obj = node as Record<string, unknown>;
+  if (isSchemaCandidateObject(obj)) {
+    return obj;
+  }
+
+  const checkedKeys = new Set<string>();
+  for (const key of PREFERRED_WRAPPER_KEYS) {
+    checkedKeys.add(key);
+    if (key in obj && obj[key] !== undefined && obj[key] !== null) {
+      const found = findSchemaObjectRecursive(obj[key], depth + 1, visited);
+      if (found) return found;
     }
   }
 
-  // If input is an array
-  if (Array.isArray(current)) {
-    if (current.length === 0) return null;
-    // Check first item
-    const first = current[0];
-    if (typeof first === 'object' && first !== null) {
-      current = first;
-    } else {
-      return null;
-    }
-  }
-
-  // If input has nested .json property (common in n8n output)
-  if (typeof current === 'object' && current !== null) {
-    const obj = current as Record<string, unknown>;
-    if (obj.json && typeof obj.json === 'object' && obj.json !== null) {
-      current = obj.json;
-    } else if (obj.data && typeof obj.data === 'object' && obj.data !== null && !Array.isArray(obj.data) && !('entities' in obj)) {
-      current = obj.data;
-    } else if (obj.schema && typeof obj.schema === 'object' && obj.schema !== null && !Array.isArray(obj.schema) && !('entities' in obj)) {
-      current = obj.schema;
-    } else if (obj.result && typeof obj.result === 'object' && obj.result !== null && !Array.isArray(obj.result) && !('entities' in obj)) {
-      current = obj.result;
-    } else if (obj.output && typeof obj.output === 'object' && obj.output !== null && !Array.isArray(obj.output) && !('entities' in obj)) {
-      current = obj.output;
-    }
-  }
-
-  if (typeof current === 'object' && current !== null && !Array.isArray(current)) {
-    return current as Record<string, unknown>;
+  for (const [key, value] of Object.entries(obj)) {
+    if (checkedKeys.has(key) || SKIP_WRAPPER_KEYS.has(key)) continue;
+    if (value === undefined || value === null) continue;
+    const found = findSchemaObjectRecursive(value, depth + 1, visited);
+    if (found) return found;
   }
 
   return null;
+}
+
+/**
+ * Describe top-level keys of a workflow response for clear diagnostics when no entities are found.
+ */
+export function describeResponseTopLevelKeys(responseBody: unknown): string {
+  let target: unknown = responseBody;
+  if (typeof target === 'string') {
+    const parsed = tryParseJsonString(target);
+    if (parsed === null) {
+      return target.trim() ? '(non-JSON text)' : '(empty body)';
+    }
+    target = parsed;
+  }
+  if (Array.isArray(target)) {
+    if (target.length === 0) return '(empty array)';
+    const first = target[0];
+    if (first && typeof first === 'object' && !Array.isArray(first)) {
+      const keys = Object.keys(first as Record<string, unknown>);
+      return keys.length > 0 ? `[0]: ${keys.join(', ')}` : '(array of empty objects)';
+    }
+    return `[array(${target.length})]`;
+  }
+  if (target && typeof target === 'object') {
+    const keys = Object.keys(target as Record<string, unknown>);
+    return keys.length > 0 ? keys.join(', ') : '(empty object)';
+  }
+  return `(${typeof target})`;
+}
+
+/**
+ * Recursively extract the consolidated schema object (containing entities or tables)
+ * from wrapped workflow responses (result, _responseData, items[0].json, json, data,
+ * body, response, output, consolidated_schema, arrays, and JSON strings).
+ */
+export function extractJsonObject(input: unknown): Record<string, unknown> | null {
+  if (!input) return null;
+  return findSchemaObjectRecursive(input, 0, new Set<object>());
 }
 
 /**
@@ -192,19 +304,14 @@ export function parseRelationshipEndpoint(raw: unknown): ParsedEndpoint {
     };
   }
 
-  // Split by dot
-  const dotParts = str.split('.').map((s) => s.trim()).filter(Boolean);
-  if (dotParts.length >= 4) {
-    if (dotParts[2].toLowerCase() === 'csv') {
-      return { dataset: dotParts[0], table: `${dotParts[1]}.csv`, column: dotParts.slice(3).join('.'), rawText: str };
+  // Split at the last dot ("table.column" -> table + column)
+  const lastDot = str.lastIndexOf('.');
+  if (lastDot > 0) {
+    const left = str.slice(0, lastDot).trim();
+    const right = str.slice(lastDot + 1).trim();
+    if (left && right) {
+      return { dataset: '', table: left, column: right, rawText: str };
     }
-    return { dataset: dotParts[0], table: dotParts[1], column: dotParts.slice(2).join('.'), rawText: str };
-  } else if (dotParts.length === 3) {
-    return { dataset: dotParts[0], table: dotParts[1], column: dotParts[2], rawText: str };
-  } else if (dotParts.length === 2) {
-    return { dataset: '', table: dotParts[0], column: dotParts[1], rawText: str };
-  } else if (dotParts.length === 1) {
-    return { dataset: '', table: dotParts[0], column: '', rawText: str };
   }
 
   return { dataset: '', table: str, column: '', rawText: str };
@@ -231,13 +338,21 @@ export function resolveEndpointToEntity(
   const targetColClean = cleanC(parsed.column);
   const targetDsClean = cleanD(parsed.dataset);
 
+  // If table had multiple dots (e.g. "dataset.table.col" split at last dot -> table="dataset.table"),
+  // prepare fallback dataset/table split for matching consolidated entity or source lineage.
+  const firstDotInTable = parsed.table.indexOf('.');
+  const fallbackDsClean = !targetDsClean && firstDotInTable > 0 ? cleanD(parsed.table.slice(0, firstDotInTable)) : '';
+  const fallbackTableClean = !targetDsClean && firstDotInTable > 0 ? cleanT(parsed.table.slice(firstDotInTable + 1)) : '';
+
   // 1. Direct match with consolidated entity name (case-insensitive & whitespace/symbol-tolerant)
   const norm = (s: string) => s.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
   const directEntity = entities.find(
     (e) =>
       cleanT(e.name) === targetTableClean ||
       norm(e.name) === norm(targetTableClean) ||
-      e.name.toLowerCase() === parsed.table.toLowerCase()
+      e.name.toLowerCase() === parsed.table.toLowerCase() ||
+      (fallbackTableClean !== '' &&
+        (cleanT(e.name) === fallbackTableClean || norm(e.name) === norm(fallbackTableClean)))
   );
   if (directEntity) {
     // Attempt exact column match, then normalized column match
@@ -278,7 +393,11 @@ export function resolveEndpointToEntity(
         const srcDsClean = cleanD(src.dataset);
 
         const colMatches = srcColClean === targetColClean;
-        const tableMatches = srcTableClean === targetTableClean;
+        const tableMatches =
+          srcTableClean === targetTableClean ||
+          (fallbackTableClean !== '' &&
+            srcTableClean === fallbackTableClean &&
+            (!fallbackDsClean || !srcDsClean || srcDsClean === fallbackDsClean));
         const dsMatches = !targetDsClean || !srcDsClean || srcDsClean === targetDsClean;
 
         if (colMatches && tableMatches && dsMatches) {
@@ -339,7 +458,11 @@ export function resolveEndpointToEntity(
 /**
  * Normalize the raw workflow response into a ConsolidatedSchema.
  */
-export function normalizeConsolidatedSchema(rawResponse: unknown, timestamp?: string): ConsolidatedSchema | null {
+export function normalizeConsolidatedSchema(
+  rawResponse: unknown,
+  timestamp?: string,
+  uploadedDatasets?: DatasetInfo[]
+): ConsolidatedSchema | null {
   const root = extractJsonObject(rawResponse);
   if (!root) return null;
 
@@ -382,15 +505,39 @@ export function normalizeConsolidatedSchema(rawResponse: unknown, timestamp?: st
 
       const columns: ConsolidatedColumn[] = [];
       const primaryKeys: string[] = [];
+      const entityPkNames = new Set<string>();
+      const addPkNames = (val: unknown) => {
+        if (typeof val === 'string') {
+          val
+            .split(',')
+            .map((s) => s.trim().toLowerCase())
+            .filter(Boolean)
+            .forEach((s) => entityPkNames.add(s));
+        } else if (Array.isArray(val)) {
+          val.forEach((v) => {
+            if (typeof v === 'string' && v.trim()) {
+              entityPkNames.add(v.trim().toLowerCase());
+            }
+          });
+        }
+      };
+      addPkNames(entityObj.primary_key);
+      addPkNames(entityObj.primaryKey);
+      addPkNames(entityObj.primary_keys);
+      addPkNames(entityObj.primaryKeys);
+
       const sourceTableMap = new Map<string, { dataset: string; table: string }>();
 
       if (Array.isArray(rawColumns)) {
         rawColumns.forEach((colItem, colIndex) => {
           if (typeof colItem === 'string') {
+            const isPk = entityPkNames.has(colItem.trim().toLowerCase());
+            if (isPk) primaryKeys.push(colItem);
             columns.push({
               id: `${entityName}-${colItem}-${colIndex}`,
               name: colItem,
               data_type: 'string',
+              is_primary_key: isPk,
               sources: [],
             });
             return;
@@ -422,8 +569,7 @@ export function normalizeConsolidatedSchema(rawResponse: unknown, timestamp?: st
               colObj.isPrimaryKey ||
               colObj.pk ||
               colObj.is_pk ||
-              (Array.isArray(entityObj.primary_keys) && entityObj.primary_keys.includes(colName)) ||
-              (Array.isArray(entityObj.primaryKeys) && entityObj.primaryKeys.includes(colName))
+              entityPkNames.has(colName.toLowerCase())
             );
 
             if (isPk) {
@@ -490,6 +636,15 @@ export function normalizeConsolidatedSchema(rawResponse: unknown, timestamp?: st
             });
           }
         });
+      }
+
+      // Check for explicit entity-level dataset field
+      const explicitEntDs = String(
+        entityObj.dataset || entityObj.dataset_name || entityObj.source_dataset || ''
+      ).trim();
+      if (explicitEntDs) {
+        sourceTableMap.set(`${explicitEntDs}::${entityName}`, { dataset: explicitEntDs, table: entityName });
+        datasetSet.add(explicitEntDs);
       }
 
       // Check for explicit source tables on entity
@@ -670,7 +825,7 @@ export function normalizeConsolidatedSchema(rawResponse: unknown, timestamp?: st
       status = 'uncertain';
     } else if (rawStatus.includes('sugg')) {
       status = 'suggested';
-    } else if (rawStatus.includes('inf') || rawStatus.includes('guess')) {
+    } else if (rawStatus === 'inferred_by_name' || rawStatus.includes('inf') || rawStatus.includes('guess')) {
       status = 'inferred';
     } else {
       status = 'confirmed';
@@ -878,15 +1033,28 @@ export function normalizeConsolidatedSchema(rawResponse: unknown, timestamp?: st
     });
   }
 
-  // 4b. Missing Table Relationships Detection & Resolution
-  // Detect unlinked business identifiers (e.g. PO_Number across Purchase Orders and Invoices)
-  const { enrichedRelationships, newUncertainties } = detectMissingRelationships(
+  // 4b. Domain-aware relationship detection & resolution
+  const { enrichedRelationships, newUncertainties, domainMode } = detectMissingRelationships(
     entities,
-    initialRelationships
+    initialRelationships,
+    { uploadedDatasets }
   );
 
   // Validate that every relationship references genuine existing tables and columns
   const relationships = validateRelationships(enrichedRelationships, entities);
+
+  // Mark kept relationship FK source columns cleanly (without flagging bare PKs as FKs on id->id)
+  for (const rel of relationships) {
+    const srcEntName = rel.source_entity.trim().toLowerCase();
+    const srcColName = rel.source_column.trim().toLowerCase();
+    if (!srcEntName || !srcColName) continue;
+    const matchedEntity = entities.find((e) => e.name.trim().toLowerCase() === srcEntName);
+    if (!matchedEntity) continue;
+    const matchedCol = matchedEntity.columns.find((c) => c.name.trim().toLowerCase() === srcColName);
+    if (matchedCol && !/^(id|uuid|guid|pk)$/i.test(srcColName)) {
+      matchedCol.is_foreign_key = true;
+    }
+  }
 
   // Merge any new uncertainties flagged during relationship analysis
   for (const unc of newUncertainties) {
@@ -950,5 +1118,6 @@ export function normalizeConsolidatedSchema(rawResponse: unknown, timestamp?: st
       uncertain_mappings: uncertainMappingsCount,
     },
     source_datasets: Array.from(datasetSet).filter(Boolean).sort(),
+    domain_mode: domainMode,
   };
 }

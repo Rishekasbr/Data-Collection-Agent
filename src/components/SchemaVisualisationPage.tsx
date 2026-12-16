@@ -1,5 +1,6 @@
 import { useState, useMemo } from 'react';
 import type { ConsolidatedSchema } from '../types/schema';
+import type { DatasetInfo } from '../types';
 import { normalizeConsolidatedSchema } from '../utils/schemaNormalizer';
 import { downloadConsolidatedSchema } from '../utils/schemaDownloader';
 import type { SchemaRunRecord } from '../utils/supabaseClient';
@@ -13,6 +14,7 @@ interface SchemaVisualisationPageProps {
   activeRawData: unknown;
   activeRequirement?: string;
   sourceDatasetNames?: string[];
+  uploadedDatasets?: DatasetInfo[];
   historyRuns: SchemaRunRecord[];
   selectedRunId: string | null;
   onSelectRunId: (id: string | null) => void;
@@ -27,6 +29,7 @@ export function SchemaVisualisationPage({
   activeRawData,
   activeRequirement: _activeRequirement,
   sourceDatasetNames: _sourceDatasetNames = [],
+  uploadedDatasets,
   historyRuns,
   selectedRunId,
   onSelectRunId,
@@ -71,9 +74,9 @@ export function SchemaVisualisationPage({
     if (!activeRawData) {
       return emptySchema;
     }
-    const result = normalizeConsolidatedSchema(activeRawData);
+    const result = normalizeConsolidatedSchema(activeRawData, undefined, uploadedDatasets);
     return result || emptySchema;
-  }, [activeRawData]);
+  }, [activeRawData, uploadedDatasets]);
 
   const activeRunRecord = useMemo(() => {
     if (selectedRunId) {
@@ -222,7 +225,7 @@ export function SchemaVisualisationPage({
       {isViewingHistorical && activeRunRecord && (
         <div
           style={{
-            margin: '12px 24px 0',
+            margin: '12px 0 0',
             padding: '10px 16px',
             backgroundColor: '#eff6ff',
             border: '1px solid #bfdbfe',

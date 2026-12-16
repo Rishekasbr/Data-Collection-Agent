@@ -119,7 +119,7 @@ export interface SubmissionPayload {
   datasets: PayloadDataset[];
   summary: PayloadSummary;
   user_requirement?: string;
-  user_requirements: UserRequirements;
+  user_requirements?: UserRequirements;
 }
 
 export interface CollectionRunContext {

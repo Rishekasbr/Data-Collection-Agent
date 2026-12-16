@@ -91,4 +91,5 @@ export interface ConsolidatedSchema {
   uncertainties: SchemaUncertainty[];
   summary: SchemaSummary;
   source_datasets: string[];
+  domain_mode?: 'same' | 'different';
 }
